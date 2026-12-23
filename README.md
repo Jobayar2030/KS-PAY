@@ -111,3 +111,7 @@ App শুধু bKash/Nagad/Rocket/Upay money-received SMS forward করবে
 FIRE site থেকে order-এর সময় KS Pay API দিয়ে payment create করে customer-কে
 `payment_url`-এ পাঠানো, আর KS Pay webhook পেলে FIRE order `PROCESSING` করা —
 এই integration এখনো করা হয়নি, KS Pay deploy + merchant setup-এর পর করা যাবে।
+
+## Design customization
+Admin → 🎨 Design: primary/background/card/button/text/checkout accent color pickers (+hex), logo initials, hero title/subtitle, button text, footer text, landing feature texts. Save করলেই landing/dashboard/checkout-এ CSS variables দিয়ে apply হয়। Reset Default Design বাটনও আছে। Default palette: deep violet/indigo + cyan/teal gradient, white cards, dark/light toggle (🌙/☀️, localStorage-এ মনে থাকে)।
+Images: `hero.webp` (landing hero), `logo.webp` (nav/footer/checkout avatar/favicon) — repo-তে এই দুইটাই তুলতে হবে, `media-generation-*.webp` original গুলো duplicate, তুলবেন না।
