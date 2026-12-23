@@ -438,7 +438,7 @@ const COLORS={bkash:'#e2136e',nagad:'#f6921e',rocket:'#8c3494',upay:'#00a651',ep
 senderbox.style.background=COLORS[method]||'#7c3aed';
 senderTitle.textContent='Enter the '+NAMES[method].split(' ')[0]+' number you will pay from.';}
 function backStep1(){step2.style.display='none';step3.style.display='none';step1.style.display='block';}
-function toStep3(){if(!/^01\d{9}$/.test(sender.value.trim())){msg2.textContent='সঠিক 11 ডিজিটের নম্বর দিন';return;}
+function toStep3(){sender.value=sender.value.replace(/[^0-9]/g,'');if(sender.value.length!==11||sender.value.slice(0,2)!=='01'){msg2.textContent='সঠিক 11 ডিজিটের নম্বর দিন';return;}
 step2.style.display='none';step3.style.display='block';appName.textContent=NAMES[method].split(' ')[0];num.textContent=NUMS[method];poll();}
 function showTrx(e){e.preventDefault();trxbox.style.display='block';}
 async function copyVal(v,btn){try{await navigator.clipboard.writeText(v);btn.textContent='Copied ✅';}catch(e){btn.textContent='Long-press copy';}setTimeout(()=>btn.textContent='Copy',2000);}
