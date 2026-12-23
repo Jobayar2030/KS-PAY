@@ -295,7 +295,7 @@ catch(e){msg.innerHTML='<span class=bad>Server-এ connect হয়নি, আ�
 function dashboardPage(){return layout('Dashboard',`<div class="wrap"><h2>Merchant Dashboard</h2><div id="app"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></div>
 <script>
 let M=null;
-async function load(){const r=await fetch('/api/dashboard');if(!r.ok){location.href='/login';return;}const d=await r.json();M=d.merchant;render(d);filterTx();fillSnippets();}
+async function load(){try{const r=await fetch('/api/dashboard');if(!r.ok){location.href='/login';return;}const d=await r.json();M=d.merchant;render(d);filterTx();fillSnippets();}catch(e){app.innerHTML='<div class=card><h3>Dashboard load হয়নি</h3><p class=muted>'+e.message+'</p><button class=btn onclick=load()>আবার চেষ্টা করুন</button></div>';}}
 function render(d){const m=d.merchant;window._tx=d.payments;app.innerHTML=\`
 <div class="grid"><div class="card"><div class="muted">Balance (verified)</div><div class="big">৳\${m.balance}</div><div>\${m.store} • \${m.email}</div></div>
 <div class="card"><div class="muted">Payments</div><div class="big">\${d.payments.length}</div><div class="ok">Completed: \${d.payments.filter(p=>p.status==='completed').length}</div></div></div>
@@ -327,7 +327,7 @@ function render(d){const m=d.merchant;window._tx=d.payments;app.innerHTML=\`
 <div id="txlist"></div></div>
 <p><button class="btn btn2" onclick="logout()">Logout</button></p>\`;}
 window._tx=[];
-function filterTx(){const q=(document.getElementById('txq')?.value||'').toLowerCase(),st=document.getElementById('txs')?.value||'';
+function filterTx(){const q=((document.getElementById('txq')||{}).value||'').toLowerCase(),st=(document.getElementById('txs')||{}).value||'';
 const list=(window._tx||[]).filter(p=>(!st||p.status===st)&&(!q||JSON.stringify(p).toLowerCase().includes(q)));
 document.getElementById('txlist').innerHTML='<div class=tablewrap><table><tr><th>Payment</th><th>Order</th><th>Amount</th><th>Status</th><th>TrxID</th></tr>'
 +list.map(p=>'<tr><td><code class=copyselect>'+p.id+'</code> <button class=copybtn data-copy="'+p.id+'" onclick="copyText(this.dataset.copy,this)">📋</button></td><td>'+(p.orderId||'')+'</td><td>৳'+p.amount+'</td><td>'+p.status+'</td><td>'+(p.trxid||'')+'</td></tr>').join('')
