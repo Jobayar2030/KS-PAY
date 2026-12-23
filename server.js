@@ -1,8 +1,10 @@
 // KS Pay — own-brand SMS-verified payment gateway (no external dependencies)
-const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto');
+const http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto'),net=require('net'),tls=require('tls');
 const PORT=process.env.PORT||3000;
 const SITE_URL=(process.env.SITE_URL||`http://localhost:${PORT}`).replace(/\/$/,'');
 const ADMIN_PASS=process.env.ADMIN_PASS||'';
+// Password-reset email (optional): SMTP_HOST, SMTP_PORT (465=SSL, 587=STARTTLS), SMTP_USER, SMTP_PASS, SMTP_FROM.
+// If SMTP is not configured, /forgot shows an admin/support fallback message instead of sending a reset link.
 const DB_FILE=path.join(__dirname,'data','db.json');
 fs.mkdirSync(path.dirname(DB_FILE),{recursive:true});
 const DEFAULT_DESIGN={primary:'#7c3aed',background:'#f5f6ff',card:'#ffffff',button:'#7c3aed',text:'#17122e',checkoutAccent:'#06b6d4',logoInitials:'KS',heroTitle:'নিজের নামে Auto Payment Gateway',heroSubtitle:'bKash • Nagad • Rocket • Upay — customer Send Money করবে, SMS আসলেই payment auto verify, আপনার site-এ webhook যাবে।',buttonText:'Free Account খুলুন',footerText:'KS Pay একটি SMS-verification system; এটি licensed bank/payment gateway নয়। Personal MFS নম্বরে commercial collection-এর ঝুঁকি merchant-এর।',features:[{title:'⚡ Auto Verification',text:'TrxID + amount + sender match হলেই payment completed, duplicate TrxID একবারই credit।'},{title:'🔌 API + Webhook',text:'REST API দিয়ে payment create, hosted checkout, HMAC-signed webhook — যেকোনো website-এ লাগানো যায়।'},{title:'📱 নিজের নম্বরেই টাকা',text:'টাকা সরাসরি আপনার bKash/Nagad নম্বরে, মাঝখানে কেউ টাকা ধরে না।'},{title:'🧾 Dashboard',text:'Balance, transactions, API key, payment method on/off — সব admin থেকে control।'}]};
@@ -24,8 +26,52 @@ function sanitizeDesign(v){v=v||{};const col=(x,f)=>hexOk(x)?String(x).toLowerCa
 return{primary:col(v.primary,DEFAULT_DESIGN.primary),background:col(v.background,DEFAULT_DESIGN.background),card:col(v.card,DEFAULT_DESIGN.card),button:col(v.button,DEFAULT_DESIGN.button),text:col(v.text,DEFAULT_DESIGN.text),checkoutAccent:col(v.checkoutAccent,DEFAULT_DESIGN.checkoutAccent),logoInitials:String(v.logoInitials||DEFAULT_DESIGN.logoInitials).slice(0,4),heroTitle:String(v.heroTitle||DEFAULT_DESIGN.heroTitle).slice(0,160),heroSubtitle:String(v.heroSubtitle||DEFAULT_DESIGN.heroSubtitle).slice(0,400),buttonText:String(v.buttonText||DEFAULT_DESIGN.buttonText).slice(0,60),footerText:String(v.footerText||DEFAULT_DESIGN.footerText).slice(0,400),features:feats.length?feats:JSON.parse(JSON.stringify(DEFAULT_DESIGN.features))};}
 function logoHtml(){const t=esc(settings().logoText||settings().siteName||'KS Pay');const ini=esc(design().logoInitials||'KS');return `<img class="logoimg" src="/logo.webp" alt="${ini}"> `+t.replace(/Pay$/i,'<b>Pay</b>');}
 let saveTimer=null;
-function save(){clearTimeout(saveTimer);saveTimer=setTimeout(()=>{const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db,null,2));fs.renameSync(tmp,DB_FILE);},30);}
-function saveNow(){const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db,null,2));fs.renameSync(tmp,DB_FILE);}
+function writeLocalDb(){const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db,null,2));fs.renameSync(tmp,DB_FILE);}
+function save(){clearTimeout(saveTimer);saveTimer=setTimeout(()=>{writeLocalDb();schedulePush();},30);}
+function saveNow(){writeLocalDb();schedulePush();}
+// --- Durable data: encrypted db backup in GitHub branch (Render free disk is ephemeral) ---
+// Env: KS_GITHUB_TOKEN (fine-grained PAT, Contents read/write on KS_GITHUB_REPO),
+// KS_DATA_KEY (long random passphrase, min 24 chars; encrypts data before upload),
+// optional KS_GITHUB_REPO (default Jobayar2030/KS-PAY), KS_DATA_BRANCH (default ks-data).
+const GH_TOKEN=process.env.KS_GITHUB_TOKEN||'',GH_REPO=process.env.KS_GITHUB_REPO||'Jobayar2030/KS-PAY',GH_BRANCH=process.env.KS_DATA_BRANCH||'ks-data',DATA_KEY=process.env.KS_DATA_KEY||'';
+const persistStatus={configured:!!(GH_TOKEN&&DATA_KEY.length>=24),loaded:false,lastPush:null,lastError:!GH_TOKEN?'KS_GITHUB_TOKEN set নাই':(DATA_KEY.length<24?'KS_DATA_KEY কমপক্ষে 24 অক্ষর দিন':null)};
+let ghSha=null,ghTimer=null,ghPushing=false,ghDirty=false;
+function encryptDb(){const iv=crypto.randomBytes(12);const c=crypto.createCipheriv('aes-256-gcm',crypto.scryptSync(DATA_KEY,'ks-pay-data-v1',32),iv);
+const data=Buffer.concat([c.update(JSON.stringify(db),'utf8'),c.final()]);return JSON.stringify({v:1,iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64'),data:data.toString('base64')});}
+function decryptDb(text){const o=JSON.parse(text);const d=crypto.createDecipheriv('aes-256-gcm',crypto.scryptSync(DATA_KEY,'ks-pay-data-v1',32),Buffer.from(o.iv,'base64'));
+d.setAuthTag(Buffer.from(o.tag,'base64'));return JSON.parse(Buffer.concat([d.update(Buffer.from(o.data,'base64')),d.final()]).toString('utf8'));}
+async function ghApi(pathname,opts){const r=await fetch('https://api.github.com/repos/'+GH_REPO+pathname,Object.assign({headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay'}},opts||{}));
+const t=await r.text();let j=null;try{j=JSON.parse(t);}catch(e){}return{status:r.status,json:j};}
+function ghWriteOpts(body){return{method:'PUT',headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay','Content-Type':'application/json'},body:JSON.stringify(body)};}
+async function ensureBranch(){const ref=await ghApi('/git/ref/heads/'+encodeURIComponent(GH_BRANCH));if(ref.status===200)return true;
+const main=await ghApi('/git/ref/heads/main');if(main.status!==200||!main.json||!main.json.object)throw new Error('main branch পাওয়া যায়নি');
+const cr=await ghApi('/git/refs',{method:'POST',headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay','Content-Type':'application/json'},body:JSON.stringify({ref:'refs/heads/'+GH_BRANCH,sha:main.json.object.sha})});
+if(cr.status!==201&&cr.status!==422)throw new Error('data branch তৈরি হয়নি ('+cr.status+')');return true;}
+async function pushDb(){if(!persistStatus.configured)return;if(ghPushing){ghDirty=true;return;}ghPushing=true;
+try{await ensureBranch();const body={message:'KS Pay data backup',content:Buffer.from(encryptDb()).toString('base64'),branch:GH_BRANCH};if(ghSha)body.sha=ghSha;
+let r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));
+if(r.status===409||r.status===422){const cur=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));if(cur.status===200&&cur.json){body.sha=cur.json.sha;ghSha=cur.json.sha;
+r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));}}
+if(r.status!==200&&r.status!==201)throw new Error('GitHub save হয়নি ('+r.status+')');
+if(r.json&&r.json.content)ghSha=r.json.content.sha;persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;
+}catch(e){persistStatus.lastError=String(e.message||e);console.error('[persist]',persistStatus.lastError);}
+ghPushing=false;if(ghDirty){ghDirty=false;schedulePush();}}
+function schedulePush(){if(!persistStatus.configured)return;clearTimeout(ghTimer);ghTimer=setTimeout(pushDb,2500);}
+function normalizeDb(){db.settings=Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),db.settings||{});
+db.settings.checkout=Object.assign({},DEFAULT_SETTINGS.checkout,(db.settings||{}).checkout||{});
+db.settings.design=Object.assign(JSON.parse(JSON.stringify(DEFAULT_DESIGN)),(db.settings||{}).design||{});
+const sm=(db.settings||{}).methods||{};db.settings.methods={};Object.keys(DEFAULT_SETTINGS.methods).forEach(k=>db.settings.methods[k]=Object.assign({},DEFAULT_SETTINGS.methods[k],sm[k]||{}));
+if(!Array.isArray(db.merchants))db.merchants=[];if(!Array.isArray(db.payments))db.payments=[];if(!Array.isArray(db.sms))db.sms=[];
+if(!db.sessions)db.sessions={};if(!db.adminSessions)db.adminSessions={};}
+async function loadRemoteDb(){if(!persistStatus.configured)return;
+try{const r=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));
+if(r.status===404){await pushDb();return;}
+if(r.status!==200||!r.json||!r.json.content)throw new Error('GitHub data পড়া যায়নি ('+r.status+')');
+ghSha=r.json.sha;const parsed=decryptDb(Buffer.from(r.json.content,'base64').toString('utf8'));
+db=Object.assign({merchants:[],payments:[],sms:[],sessions:{},adminSessions:{},settings:JSON.parse(JSON.stringify(DEFAULT_SETTINGS))},parsed);
+normalizeDb();writeLocalDb();persistStatus.loaded=true;persistStatus.lastError=null;console.log('[persist] data loaded from GitHub branch '+GH_BRANCH);
+}catch(e){persistStatus.lastError=String(e.message||e);console.error('[persist]',persistStatus.lastError);}}
+
 const uid=p=>p+crypto.randomBytes(9).toString('hex');
 const token=()=>crypto.randomBytes(32).toString('hex');
 const sha=s=>crypto.createHash('sha256').update(String(s)).digest('hex');
@@ -35,6 +81,50 @@ function safeEq(a,b){const x=Buffer.from(String(a||'')),y=Buffer.from(String(b||
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function json(res,code,obj){const b=JSON.stringify(obj);res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(b);}
 function html(res,code,body){res.writeHead(code,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});res.end(body);}
+function smtpFromAddr(){const f=String(process.env.SMTP_FROM||'');const m=f.match(/<([^>]+)>/);return (m?m[1]:f).trim();}
+function smtpConfigured(){return !!(process.env.SMTP_HOST&&smtpFromAddr());}
+// Minimal SMTP client (no external dependencies): SSL on 465, STARTTLS on 587, AUTH LOGIN when SMTP_USER is set.
+function sendMail(to,subject,text){return new Promise((resolve,reject)=>{
+const host=process.env.SMTP_HOST,port=Number(process.env.SMTP_PORT||587),user=process.env.SMTP_USER||'',pass=process.env.SMTP_PASS||'';
+let sock=null,buf='',cur=[],waiters=[],done=false;
+const timer=setTimeout(()=>fail(new Error('SMTP timeout')),15000);
+function fail(e){if(done)return;done=true;clearTimeout(timer);try{if(sock)sock.destroy();}catch(_){}reject(e);}
+function onData(d){buf+=d;let i;while((i=buf.indexOf('\r\n'))>=0){const line=buf.slice(0,i);buf=buf.slice(i+2);cur.push(line);
+if(/^\d{3}( |$)/.test(line)){const r={code:Number(line.slice(0,3)),lines:cur};cur=[];const w=waiters.shift();if(w)w(r);}}}
+function reply(){return new Promise(r=>waiters.push(r));}
+async function cmd(c,expect){sock.write(c+'\r\n');const r=await reply();
+if(expect&&!expect.includes(r.code))throw new Error('SMTP '+c.split(' ')[0]+' rejected ('+r.code+')');return r;}
+async function ehlo(){return cmd('EHLO '+(()=>{try{return new URL(SITE_URL).hostname;}catch(e){return 'localhost';}})(),[250]);}
+(async()=>{
+const secure=port===465||process.env.SMTP_SECURE==='1';
+const greet=reply();
+sock=secure?tls.connect({host,port,servername:host}):net.connect({host,port});
+sock.setEncoding('utf8');sock.on('data',onData);sock.on('error',fail);
+const g=await greet;if(g.code!==220)throw new Error('SMTP greeting rejected ('+g.code+')');
+let eh=await ehlo();
+if(!secure&&process.env.SMTP_STARTTLS!=='0'&&eh.lines.join('\n').toUpperCase().includes('STARTTLS')){
+await cmd('STARTTLS',[220]);
+const plain=sock;plain.removeListener('data',onData);
+sock=tls.connect({socket:plain,servername:host});sock.setEncoding('utf8');sock.on('data',onData);sock.on('error',fail);
+await new Promise((res,rej)=>{sock.once('secureConnect',res);sock.once('error',rej);});
+eh=await ehlo();}
+if(user){await cmd('AUTH LOGIN',[334]);await cmd(Buffer.from(user).toString('base64'),[334]);
+await cmd(Buffer.from(pass).toString('base64'),[235]);}
+await cmd('MAIL FROM:<'+smtpFromAddr()+'>',[250]);
+await cmd('RCPT TO:<'+to+'>',[250,251]);
+await cmd('DATA',[354]);
+const headers='From: '+process.env.SMTP_FROM+'\r\nTo: <'+to+'>\r\nSubject: =?UTF-8?B?'+Buffer.from(subject).toString('base64')+'?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n';
+const body=String(text).replace(/\r?\n/g,'\r\n').replace(/^\./gm,'..');
+sock.write(headers+body+'\r\n.\r\n');
+const sent=await reply();if(sent.code!==250)throw new Error('SMTP DATA rejected ('+sent.code+')');
+try{sock.write('QUIT\r\n');}catch(e){}
+done=true;clearTimeout(timer);sock.end();resolve(true);
+})().catch(fail);
+});}
+async function sendResetEmail(to,link){
+const site=settings().siteName;
+await sendMail(to,site+' password reset',
+site+' account-এর password reset করতে এই link-এ যান:\n\n'+link+'\n\nLink-টি 1 ঘণ্টা পর্যন্ত কাজ করবে। আপনি reset না চাইলে এই email ignore করুন।\n\n— '+site);}
 function readBody(req){return new Promise(r=>{let d='';req.on('data',c=>{d+=c;if(d.length>1e6)req.destroy();});req.on('end',()=>{try{r(JSON.parse(d||'{}'));}catch(e){r({});}});});}
 function cookies(req){const o={};(req.headers.cookie||'').split(';').forEach(p=>{const i=p.indexOf('=');if(i>0)o[p.slice(0,i).trim()]=decodeURIComponent(p.slice(i+1).trim());});return o;}
 function merchantFromReq(req){const t=cookies(req).kspay_session;if(!t||!db.sessions[t])return null;if(db.sessions[t].exp<Date.now()){delete db.sessions[t];save();return null;}return db.merchants.find(m=>m.id===db.sessions[t].merchantId)||null;}
@@ -67,14 +157,46 @@ code{background:var(--bg);padding:2px 6px;border-radius:6px;word-break:break-all
 details.card summary{cursor:pointer;font-weight:800;font-size:17px}details.card p{margin:12px 0 2px}
 .skel{border-radius:20px;min-height:120px;background:linear-gradient(100deg,var(--card) 40%,color-mix(in srgb,var(--primary) 14%,var(--card)) 50%,var(--card) 60%);background-size:200% 100%;animation:shimmer 1.3s infinite;margin:14px 0}@keyframes shimmer{to{background-position:-200% 0}}
 #toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,80px);background:#17122e;color:#fff;padding:14px 22px;border-radius:14px;font-weight:800;box-shadow:0 18px 45px rgba(0,0,0,.35);opacity:0;transition:.35s;z-index:999;max-width:92vw;text-align:center}#toast.show{transform:translate(-50%,0);opacity:1}
-.copybtn{cursor:pointer;border:1px solid color-mix(in srgb,var(--primary) 35%,transparent);background:var(--bg);color:var(--text);border-radius:9px;padding:5px 10px;font-weight:700;transition:.2s}.copybtn:hover{border-color:var(--accent);transform:translateY(-1px)}
+.copybtn{cursor:pointer;border:1px solid color-mix(in srgb,var(--primary) 35%,transparent);background:var(--bg);color:var(--text);border-radius:9px;padding:5px 10px;font-weight:700;transition:.2s}.copybtn:hover{border-color:var(--accent);transform:translateY(-1px)}code,.copyselect{cursor:pointer}
 .themebtn{cursor:pointer;border:1px solid color-mix(in srgb,var(--primary) 35%,transparent);background:var(--card);color:var(--card-text);border-radius:12px;padding:10px 13px;font-size:16px}
 .footgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:18px;text-align:left}
 .logoimg{width:44px;height:44px;border-radius:13px;object-fit:cover;vertical-align:middle;box-shadow:0 10px 24px rgba(124,58,237,.35)}.heroimg{width:100%;border-radius:22px;box-shadow:0 28px 60px rgba(0,0,0,.32);display:block;animation:floaty 5s ease-in-out infinite}.mockwrap{margin-top:-46px;position:relative;z-index:2;padding:0 14px}.badge{display:inline-block;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.4);padding:6px 13px;border-radius:999px;font-weight:800;font-size:13px} input[type=color]{height:52px;padding:4px;cursor:pointer}.colorrow{display:grid;grid-template-columns:1fr 84px;gap:10px;align-items:end}.colorrow input[type=text]{margin-bottom:12px}.showgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin:18px 0}.showcard{padding:12px;overflow:hidden}.showcard img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:16px;display:block;transition:transform .45s ease}.showcard:hover img{transform:scale(1.035)}.showcard h3{margin:14px 6px 4px}.showcard p{margin:0 6px 8px}
-</style></head><body><div class="nav"><a class="logo" href="/">${logoHtml()}</a><div><a href="/#features">Features</a> &nbsp; <a href="/#pricing">Pricing</a> &nbsp; <a href="/login">Login</a> &nbsp; <a class="btn" href="/register">Register Free</a> <button class="themebtn" id="themebtn" onclick="toggleTheme()" title="Dark / Light">🌙</button></div></div>${body}<div class="wrap" style="padding-bottom:30px"><div class="card"><div class="footgrid"><div><div class="logo" style="font-size:21px">${logoHtml()}</div><p class="muted">${esc(design().footerText)}</p></div><div><b>Product</b><p><a href="/#features">Features</a><br><a href="/#how">কীভাবে কাজ করে</a><br><a href="/#pricing">Pricing</a><br><a href="/#faq">FAQ</a></p></div><div><b>Merchant</b><p><a href="/register">Register</a><br><a href="/login">Login</a><br><a href="/dashboard">Dashboard</a></p></div><div><b>Support</b><p class="muted">${esc(settings().support)}</p></div></div></div></div><div id="toast"></div><script>
+.passwrap{position:relative}.passwrap input{padding-right:52px}.passtoggle{position:absolute;right:6px;top:6px;border:0;background:transparent;cursor:pointer;font-size:19px;padding:7px;line-height:1}
+.checkrow{display:flex;align-items:center;gap:8px;margin:2px 0 14px;cursor:pointer}.checkrow input{width:auto;margin:0}
+.authlinks{display:flex;gap:14px;flex-wrap:wrap;margin-top:16px;padding-top:14px;border-top:1px solid color-mix(in srgb,var(--primary) 18%,transparent)}
+</style></head><body><div class="nav"><a class="logo" href="/">${logoHtml()}</a><div><a href="/#features">Features</a> &nbsp; <a href="/#pricing">Pricing</a> &nbsp; <a href="/login">Login</a> &nbsp; <a class="btn" href="/register">Register Free</a> <button class="themebtn" id="themebtn" onclick="toggleTheme()" title="Dark / Light">🌙</button></div></div>${body}<div class="wrap" style="padding-bottom:30px"><div class="card"><div class="footgrid"><div><div class="logo" style="font-size:21px">${logoHtml()}</div><p class="muted">${esc(design().footerText)}</p></div><div><b>Product</b><p><a href="/#features">Features</a><br><a href="/#how">কীভাবে কাজ করে</a><br><a href="/#pricing">Pricing</a><br><a href="/#faq">FAQ</a></p></div><div><b>Merchant</b><p><a href="/register">Register</a><br><a href="/login">Login</a><br><a href="/forgot">Forgot Password</a><br><a href="/dashboard">Dashboard</a></p></div><div><b>Support</b><p class="muted">${esc(settings().support)}</p></div></div></div></div><div id="toast"></div><script>
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600);}
-async function copyText(v,btn){try{await navigator.clipboard.writeText(v);toast('Copied ✅');if(btn){const o=btn.textContent;btn.textContent='Copied ✅';setTimeout(()=>btn.textContent=o,1600);}}catch(e){toast('Copy হয়নি, manually copy করুন');}}
+function selectCopyTarget(btn){let el=null;
+if(btn){const box=btn.closest('p,div,td,li')||btn.parentElement;
+if(box)el=box.querySelector('code,.copyselect,input[readonly]');
+if(!el&&btn.previousElementSibling)el=btn.previousElementSibling;}
+if(!el)return false;
+try{if(el.tagName==='INPUT'||el.tagName==='TEXTAREA'){el.focus();el.select();el.setSelectionRange(0,el.value.length);}
+else{const r=document.createRange();r.selectNodeContents(el);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);}
+el.scrollIntoView({block:'nearest'});}catch(e){return false;}
+return true;}
+async function copyText(v,btn){v=String(v==null?'':v);
+if(!v){toast('Copy করার কিছু নাই');return false;}
+let ok=false;
+try{if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){await navigator.clipboard.writeText(v);ok=true;}}catch(e){ok=false;}
+if(!ok){try{const ta=document.createElement('textarea');ta.value=v;ta.setAttribute('readonly','');
+ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';
+document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);
+ok=document.execCommand('copy');document.body.removeChild(ta);}catch(e){ok=false;}}
+if(btn&&!btn._orig)btn._orig=btn.textContent;
+if(ok){toast('Copied ✅');if(btn){btn.textContent='Copied ✅';clearTimeout(btn._h);btn._h=setTimeout(()=>btn.textContent=btn._orig,1800);}}
+else{const sel=selectCopyTarget(btn);
+toast(sel?'Copy হয়নি — লেখাটা select করে দিলাম, long-press করে Copy করুন':'Copy হয়নি, লেখাটা long-press করে manually copy করুন');
+if(btn){btn.textContent=sel?'Select করা আছে 👆':'Copy হয়নি ❌';clearTimeout(btn._h);btn._h=setTimeout(()=>btn.textContent=btn._orig,2600);}}
+return ok;}
+document.addEventListener('click',function(e){
+const el=e.target.closest?e.target.closest('code,.copyselect,input[readonly]'):null;
+if(!el)return;
+if(el.tagName==='INPUT'){el.select();try{el.setSelectionRange(0,el.value.length);}catch(err){}}
+else if(el.textContent.trim()){try{const r=document.createRange();r.selectNodeContents(el);
+const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);}catch(err){}}});
 function toggleTheme(){const cur=document.documentElement.dataset.theme==='dark'?'light':'dark';document.documentElement.dataset.theme=cur;try{localStorage.setItem('kspay_theme',cur)}catch(e){}themeIcon();}
+function togglePass(id,btn){const i=document.getElementById(id);if(!i)return;const show=i.type==='password';i.type=show?'text':'password';btn.textContent=show?'🙈':'👁️';btn.setAttribute('aria-label',show?'Password লুকান':'Password দেখুন');i.focus();}
 function themeIcon(){const b=document.getElementById('themebtn');if(b)b.textContent=document.documentElement.dataset.theme==='dark'?'☀️':'🌙';}themeIcon();
 </script></body></html>`;}
 function landing(){const D=design();const methods=['nagad','rocket','bkash','upay'].filter(k=>settings().methods[k].on);
@@ -115,28 +237,76 @@ return layout('Free Auto Payment Gateway',`<div class="wrap">
 <details class="card"><summary>কোনো fee আছে?</summary><p class="muted">না, KS Pay free — setup fee বা percentage cut নাই।</p></details>
 <details class="card"><summary>যেকোনো website-এ লাগানো যাবে?</summary><p class="muted">হ্যাঁ, REST API + HMAC-signed webhook দিয়ে যেকোনো site-এ integration করা যায়।</p></details></div>
 </div>`);}
-function authPage(mode){const reg=mode==='register';return layout(reg?'Register':'Login',`<div class="wrap" style="max-width:460px"><div class="card"><h2>${reg?'Merchant Register':'Merchant Login'}</h2>
-${reg?'<label>Your Name</label><input id="name"><label>Store Name</label><input id="store" placeholder="FIRE DIAMOND BD">':''}
-<label>Email</label><input id="email" type="email"><label>Password</label><input id="pass" type="password">
-<button class="btn" style="width:100%" onclick="go()">${reg?'Register':'Login'}</button><p id="msg"></p>
-<p class="muted">${reg?'Account আছে? <a href="/login">Login</a>':'Account নাই? <a href="/register">Register</a>'}</p></div></div>
-<script>async function go(){const b={email:email.value,password:pass.value};${reg?"b.name=name.value;b.store=store.value;":''}
-const r=await fetch('/api/auth/${mode}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();
-if(r.ok){if(d.device_key)alert('আপনার SMS Device Key (একবারই দেখাবে, save করুন): '+d.device_key);location.href='/dashboard';}else msg.innerHTML='<span class=bad>'+d.error+'</span>';}</script>`);}
+function passField(id,label,autocomplete){
+return `<label for="${id}">${label}</label><div class="passwrap"><input id="${id}" type="password" autocomplete="${autocomplete}" required minlength="6"><button type="button" class="passtoggle" onclick="togglePass('${id}',this)" aria-label="Password দেখুন" title="Password দেখুন / লুকান">👁️</button></div>`;}
+function authLinks(active){
+const item=(href,text,key)=>active===key?`<b>${text}</b>`:`<a href="${href}">${text}</a>`;
+return `<div class="authlinks">${item('/login','🔐 Login','login')}${item('/register','📝 Register','register')}${item('/forgot','❓ Forgot Password','forgot')}</div>`;}
+function authPage(mode){const reg=mode==='register';return layout(reg?'Register':'Login',`<div class="wrap" style="max-width:460px"><div class="card"><h2>${reg?'📝 Merchant Register':'🔐 Merchant Login'}</h2>
+<form onsubmit="go(event)">
+${reg?'<label for="name">Your Name</label><input id="name" autocomplete="name"><label for="store">Store Name</label><input id="store" placeholder="FIRE DIAMOND BD">':''}
+<label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+${passField('pass','Password',reg?'new-password':'current-password')}
+${reg?'<p class="muted">কমপক্ষে 6 অক্ষরের password দিন।</p>':'<label class="checkrow"><input type="checkbox" id="remember" checked> Remember me — 30 দিন login থাকবে</label>'}
+<button class="btn" type="submit" style="width:100%">${reg?'Register':'Login'}</button></form><p id="msg" aria-live="polite"></p>
+${reg?'<p class="muted">Account আছে? <a href="/login"><b>Login করুন</b></a></p>':'<p class="muted">Account নাই? <a href="/register"><b>Register করুন</b></a> &nbsp;•&nbsp; Password ভুলে গেছেন? <a href="/forgot"><b>Forgot Password</b></a></p>'}
+${authLinks(mode)}</div></div>
+<script>async function go(ev){ev.preventDefault();const b={email:email.value,password:pass.value};${reg?"b.name=name.value;b.store=store.value;":"b.remember=document.getElementById('remember').checked;"}
+msg.textContent='অপেক্ষা করুন…';
+try{const r=await fetch('/api/auth/${mode}',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});const d=await r.json();
+if(r.ok){if(d.device_key)alert('আপনার SMS Device Key (একবারই দেখাবে, save করুন): '+d.device_key);location.href='/dashboard';}
+else msg.innerHTML='<span class=bad>'+(d.error||'হয়নি, আবার চেষ্টা করুন')+'</span>';}
+catch(e){msg.innerHTML='<span class=bad>Server-এ connect হয়নি, আবার চেষ্টা করুন</span>';}}</script>`);}
+function forgotPage(){return layout('Forgot Password',`<div class="wrap" style="max-width:460px"><div class="card"><h2>❓ Forgot Password</h2>
+<p class="muted">Account-এর email দিন। Email reset চালু থাকলে password বদলানোর link পাঠানো হবে (1 ঘণ্টা পর্যন্ত কাজ করবে)।</p>
+<form onsubmit="go(event)"><label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+<button class="btn" type="submit" style="width:100%">Reset Link পাঠান</button></form><p id="msg" aria-live="polite"></p>
+${authLinks('forgot')}</div></div>
+<script>async function go(ev){ev.preventDefault();msg.textContent='অপেক্ষা করুন…';
+try{const r=await fetch('/api/auth/forgot',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value})});const d=await r.json();
+msg.innerHTML='<span class="'+(r.ok?'ok':'bad')+'">'+(d.message||d.error||'হয়নি, আবার চেষ্টা করুন')+'</span>';}
+catch(e){msg.innerHTML='<span class=bad>Server-এ connect হয়নি, আবার চেষ্টা করুন</span>';}}</script>`);}
+function resetPage(){return layout('Reset Password',`<div class="wrap" style="max-width:460px"><div class="card"><h2>🔑 নতুন Password দিন</h2>
+<form onsubmit="go(event)">${passField('pass','নতুন Password','new-password')}${passField('pass2','নতুন Password আবার দিন','new-password')}
+<button class="btn" type="submit" style="width:100%">Password বদলান</button></form><p id="msg" aria-live="polite"></p>
+${authLinks('forgot')}</div></div>
+<script>const token=new URLSearchParams(location.search).get('token')||'';
+if(!token)msg.innerHTML='<span class=bad>Reset link ঠিক নাই। <a href="/forgot">আবার Forgot Password করুন</a></span>';
+async function go(ev){ev.preventDefault();
+if(pass.value.length<6){msg.innerHTML='<span class=bad>কমপক্ষে 6 অক্ষরের password দিন</span>';return;}
+if(pass.value!==pass2.value){msg.innerHTML='<span class=bad>দুইটা password মিলছে না</span>';return;}
+msg.textContent='অপেক্ষা করুন…';
+try{const r=await fetch('/api/auth/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:token,password:pass.value})});const d=await r.json();
+if(r.ok){msg.innerHTML='<span class=ok>'+d.message+'</span>';setTimeout(()=>location.href='/login',1200);}
+else msg.innerHTML='<span class=bad>'+(d.error||'হয়নি, আবার চেষ্টা করুন')+'</span>';}
+catch(e){msg.innerHTML='<span class=bad>Server-এ connect হয়নি, আবার চেষ্টা করুন</span>';}}</script>`);}
 function dashboardPage(){return layout('Dashboard',`<div class="wrap"><h2>Merchant Dashboard</h2><div id="app"><div class="skel"></div><div class="skel"></div><div class="skel"></div></div></div>
 <script>
 let M=null;
-async function load(){const r=await fetch('/api/dashboard');if(!r.ok){location.href='/login';return;}const d=await r.json();M=d.merchant;render(d);filterTx();}
+async function load(){const r=await fetch('/api/dashboard');if(!r.ok){location.href='/login';return;}const d=await r.json();M=d.merchant;render(d);filterTx();fillSnippets();}
 function render(d){const m=d.merchant;window._tx=d.payments;app.innerHTML=\`
 <div class="grid"><div class="card"><div class="muted">Balance (verified)</div><div class="big">৳\${m.balance}</div><div>\${m.store} • \${m.email}</div></div>
 <div class="card"><div class="muted">Payments</div><div class="big">\${d.payments.length}</div><div class="ok">Completed: \${d.payments.filter(p=>p.status==='completed').length}</div></div></div>
-<div class="card"><h3>Payment Methods (নিজের নম্বর)</h3>\${Object.keys(m.methods).map(k=>\`<div class="methodhead"><img src="/\${k}.png" alt="\${k}"><label style="text-transform:capitalize;font-weight:700;margin:0">\${k}</label></div><input id="num_\${k}" value="\${m.methods[k].number||''}" placeholder="01XXXXXXXXX"><div class="methodrow"><label><input type="checkbox" id="on_\${k}" \${m.methods[k].on?'checked':''}> On</label><span class="muted">\${k} চালু/বন্ধ</span></div>\`).join('')}
+<div class="card"><h3>Payment Methods (নিজের নম্বর)</h3>\${Object.keys(m.methods).map(k=>\`<div class="methodhead"><img src="/\${k}.png" alt="\${k}"><label style="text-transform:capitalize;font-weight:700;margin:0">\${k}</label></div><input id="num_\${k}" value="\${m.methods[k].number||''}" placeholder="01XXXXXXXXX"><button type="button" class="copybtn" onclick="copyText(document.getElementById('num_\${k}').value,this)">📋 নম্বর Copy</button><div class="methodrow"><label><input type="checkbox" id="on_\${k}" \${m.methods[k].on?'checked':''}> On</label><span class="muted">\${k} চালু/বন্ধ</span></div>\`).join('')}
 <button class="btn" onclick="saveMethods()">Save Methods</button></div>
 <div class="card"><h3>API Keys</h3><div id="keys">\${m.apiKeys.map(k=>\`<p><code>\${k.prefix}…</code> \${k.revoked?'<span class=bad>revoked</span>':'<span class=ok>active</span>'} \${k.revoked?'':'<button class="btn btn2" onclick="revokeKey(\\''+k.id+'\\')">Revoke</button>'}</p>\`).join('')||'<p class=muted>কোনো key নাই</p>'}</div>
 <button class="btn" onclick="newKey()">New API Key</button><p id="newkey"></p></div>
 <div class="card"><h3>Webhook</h3><label>Webhook URL</label><input id="wh" value="\${m.webhookUrl||''}" placeholder="https://yoursite.com/kspay-webhook">
-<label>Webhook Secret (signature verify-এর জন্য)</label><input value="\${m.webhookSecret}" readonly><button class="copybtn" data-copy="\${m.webhookSecret}" onclick="copyText(this.dataset.copy,this)">📋 Copy Secret</button>
+<label>Webhook Secret (signature verify-এর জন্য)</label><input class="copyselect" value="\${m.webhookSecret}" readonly title="Tap করলে select হবে"><button class="copybtn" data-copy="\${m.webhookSecret}" onclick="copyText(this.dataset.copy,this)">📋 Copy Secret</button>
 <button class="btn" onclick="saveWebhook()">Save Webhook</button></div>
+<div class="card"><h3>🔌 অন্য Site-এ KS Pay Add করুন (Integration)</h3>
+<p class="muted">যেকোনো website-এ এই একই Auto Payment system বসাতে পারবেন: উপরে API Key বানান, Webhook URL বসান, তারপর নিচের code আপনার site-এর server-এ বসান। Customer KS Pay checkout-এ bKash/Nagad/Rocket/Upay দিয়ে pay করবে, payment complete হইলে আপনার site-এ webhook যাবে।</p>
+<label>Payment Link বানান (code ছাড়াই share করা যাবে)</label>
+<input id="pl_amount" type="number" min="1" placeholder="Amount (BDT) যেমন: 100">
+<input id="pl_order" placeholder="Order ID (optional) যেমন: ORD-1001">
+<button class="btn" onclick="makeLink()">Payment Link বানান</button><p id="pl_out"></p>
+<label>Server code (Node.js) — API Key আপনার server-এ রাখুন, browser-এ না</label>
+<textarea id="snip_create" rows="9" readonly style="width:100%"></textarea>
+<button class="copybtn" onclick="copyText(document.getElementById('snip_create').value,this)">📋 Code Copy</button>
+<label>Webhook (payment complete হইলে আপনার site-এ যাবে)</label>
+<textarea id="snip_hook" rows="7" readonly style="width:100%"></textarea>
+<button class="copybtn" onclick="copyText(document.getElementById('snip_hook').value,this)">📋 Webhook Info Copy</button>
+<p class="muted">Payment check: GET /api/v1/payments/{payment_id} (Authorization: Bearer API_KEY)</p></div>
 <div class="card"><h3>SMS Device</h3><p class="muted">Android SMS app-এ এই server URL আর device key বসান। Key হারালে নতুন বানান (পুরনো বন্ধ হয়ে যাবে)।</p>
 <button class="btn" onclick="regenDevice()">New Device Key</button><p id="devkey"></p></div>
 <div class="card"><h3>Transactions</h3>
@@ -148,14 +318,22 @@ window._tx=[];
 function filterTx(){const q=(document.getElementById('txq')?.value||'').toLowerCase(),st=document.getElementById('txs')?.value||'';
 const list=(window._tx||[]).filter(p=>(!st||p.status===st)&&(!q||JSON.stringify(p).toLowerCase().includes(q)));
 document.getElementById('txlist').innerHTML='<div class=tablewrap><table><tr><th>Payment</th><th>Order</th><th>Amount</th><th>Status</th><th>TrxID</th></tr>'
-+list.map(p=>'<tr><td><code>'+p.id+'</code> <button class=copybtn data-copy=""+p.id+"" onclick="copyText(this.dataset.copy,this)">📋</button></td><td>'+(p.orderId||'')+'</td><td>৳'+p.amount+'</td><td>'+p.status+'</td><td>'+(p.trxid||'')+'</td></tr>').join('')
++list.map(p=>'<tr><td><code class=copyselect>'+p.id+'</code> <button class=copybtn data-copy="'+p.id+'" onclick="copyText(this.dataset.copy,this)">📋</button></td><td>'+(p.orderId||'')+'</td><td>৳'+p.amount+'</td><td>'+p.status+'</td><td>'+(p.trxid||'')+'</td></tr>').join('')
 +'</table></div><p class=muted>'+list.length+' transactions</p>';}
 async function saveMethods(){const methods={};Object.keys(M.methods).forEach(k=>methods[k]={number:document.getElementById('num_'+k).value.trim(),on:document.getElementById('on_'+k).checked});
 await fetch('/api/methods',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({methods})});toast('Saved ✅');load();}
-async function newKey(){const r=await fetch('/api/keys',{method:'POST'});const d=await r.json();newkey.innerHTML='নতুন API Key (একবারই দেখাবে): <code>'+d.api_key+'</code> <button class=copybtn data-copy=""+d.api_key+"" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('API Key তৈরি ✅');}
+async function newKey(){const r=await fetch('/api/keys',{method:'POST'});const d=await r.json();newkey.innerHTML='নতুন API Key (একবারই দেখাবে): <code class=copyselect>'+d.api_key+'</code> <button class=copybtn data-copy="'+d.api_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('API Key তৈরি ✅');}
 async function revokeKey(id){await fetch('/api/keys/'+id,{method:'DELETE'});load();}
 async function saveWebhook(){await fetch('/api/webhook',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({webhookUrl:wh.value.trim()})});toast('Saved ✅');}
-async function regenDevice(){const r=await fetch('/api/device-key/regen',{method:'POST'});const d=await r.json();devkey.innerHTML='Device Key: <code>'+d.device_key+'</code> <button class=copybtn data-copy=""+d.device_key+"" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('Device Key তৈরি ✅');}
+async function regenDevice(){const r=await fetch('/api/device-key/regen',{method:'POST'});const d=await r.json();devkey.innerHTML='Device Key: <code class=copyselect>'+d.device_key+'</code> <button class=copybtn data-copy="'+d.device_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('Device Key তৈরি ✅');}
+function fillSnippets(){const o=location.origin;const a=document.getElementById('snip_create'),b=document.getElementById('snip_hook');if(!a||!b)return;
+a.value="const r = await fetch('"+o+"/api/v1/payments/create', {\n  method: 'POST',\n  headers: { 'Content-Type': 'application/json',\n    'Authorization': 'Bearer YOUR_API_KEY' },\n  body: JSON.stringify({ amount: 100, order_id: 'ORD-1001',\n    redirect_url: 'https://yoursite.com/payment-success',\n    cancel_url: 'https://yoursite.com/payment-cancel',\n    webhook_url: 'https://yoursite.com/kspay-webhook' })\n});\nconst d = await r.json();\n// customer-কে এই link-এ পাঠান:\nlocation.href = d.payment_url;";
+b.value="KS Pay payment complete হইলে POST webhook পাঠাবে:\n{ event: 'payment.completed', payment_id, order_id,\n  amount, currency: 'BDT', status: 'completed',\n  trx_id, payment_method, sender_number }\nHeader: X-KSPay-Signature: sha256=<HMAC-SHA256(raw body, Webhook Secret)>\nSignature verify করে তবেই order complete করুন।";}
+async function makeLink(){const amount=Number(document.getElementById('pl_amount').value);const order_id=document.getElementById('pl_order').value.trim();
+if(!amount||amount<1){toast('Amount ঠিক দিন');return;}
+const r=await fetch('/api/payment-link',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({amount,order_id})});const d=await r.json();
+if(!r.ok){toast(d.error||'হয়নি');return;}
+document.getElementById('pl_out').innerHTML='Payment Link: <code class=copyselect>'+d.payment_url+'</code> <button class=copybtn data-copy="'+d.payment_url+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button> <a href="'+d.payment_url+'" target="_blank" rel="noopener">Open</a>';toast('Payment Link তৈরি ✅');}
 async function logout(){await fetch('/api/auth/logout',{method:'POST'});location.href='/';}
 load();</script>`);}
 function checkoutPage(p,m){const S=settings();const effNum=k=>((m.methods[k]&&m.methods[k].number)||S.methods[k].number||'');
@@ -174,16 +352,16 @@ return `<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8"><meta name="v
 .mname{font-size:19px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .trxid{color:#8a8f98;font-size:13px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px}
 .count{color:#8a8f98;font-size:13px;margin-top:5px}
-.amt{font-size:24px;font-weight:900;white-space:nowrap}.amt span{font-size:18px;color:#333}
-.tabs{display:flex;gap:10px;margin:22px 0 16px}
-.tab{padding:11px 18px;border:1.5px solid #d7dae0;border-radius:10px;font-weight:700;font-size:16px;color:#222;background:#fff;cursor:pointer}
+.amt{font-size:20px;font-weight:900;white-space:nowrap}.amt span{font-size:15px;color:#333}
+.tabs{display:flex;gap:10px;margin:18px 0 14px}
+.tab{padding:9px 15px;border:1.5px solid #d7dae0;border-radius:10px;font-weight:700;font-size:14px;color:#222;background:#fff;cursor:pointer}
 .tab{transition:.25s}.tab.on{border-color:var(--accent);color:var(--primary);background:color-mix(in srgb,var(--accent) 10%,#fff)}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .mcard{border:1.5px solid #e3e5ea;border-radius:16px;cursor:pointer;background:#fff;overflow:hidden;transition:.25s;box-shadow:0 8px 24px rgba(76,29,149,.08)}.mcard:hover{transform:translateY(-3px);box-shadow:0 16px 34px rgba(76,29,149,.16)}
-.mcard.sel{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
-.brandlogo{height:52px;max-width:82%;object-fit:contain}.mlogo{min-height:72px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:12px 6px}
-.mlabel{border-top:1px solid #e3e5ea;text-align:center;padding:12px 4px;font-size:15px;color:#222}
-.pay{width:100%;background:#d7e3f8;color:#5b6b8c;border:0;border-radius:12px;padding:18px;font-size:18px;font-weight:800;margin-top:22px;cursor:pointer}
+.mcard{position:relative}.mcard.sel{border-color:var(--accent);box-shadow:0 12px 28px -14px rgba(124,58,237,.5),0 0 0 1px var(--accent)}.mcard.sel::after{content:'✓';position:absolute;top:8px;right:8px;width:22px;height:22px;border-radius:50%;background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;font-size:13px;font-weight:900;display:flex;align-items:center;justify-content:center}
+.brandlogo{height:34px;max-width:76%;object-fit:contain}.mlogo{min-height:56px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:10px 6px}
+.mlabel{border-top:1px solid #e3e5ea;text-align:center;padding:9px 4px;font-size:13.5px;color:#222}
+.pay{width:100%;background:#d7e3f8;color:#5b6b8c;border:0;border-radius:12px;padding:15px;font-size:16px;font-weight:800;margin-top:18px;cursor:pointer}
 .pay{transition:.25s}.pay.ready{background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff;box-shadow:0 14px 30px rgba(124,58,237,.32)}.pay:hover{transform:translateY(-2px)}
 .cancel{display:block;text-align:center;margin:16px 0 8px;color:#334155;text-decoration:underline;font-size:15px}
 .foot{margin-top:auto;padding-top:36px;display:flex;justify-content:space-between;color:#8a8f98;font-size:15px}
@@ -200,16 +378,27 @@ input{width:100%;padding:12px;border:1px solid #ccc;border-radius:10px;margin:6p
 <div id="step1"><div class="grid">${cards}</div>
 <div class="alert" id="alert"></div>
 <button class="pay" id="paybtn" onclick="toStep2()">${p.amount} BDT পেমেন্ট করুন</button></div>
-<div id="step2" style="display:none"><p id="inst"></p><p class="num" id="num"></p>
-<button class="pay ready" style="background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('num').textContent);this.textContent='Copied ✅'">নম্বর Copy করুন</button>
+<div id="step2" style="display:none"><p id="inst"></p><p class="num" id="num" title="Tap করলে select হবে" onclick="selectNum()"></p>
+<button class="pay ready" style="background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff" onclick="copyNumber(this)">নম্বর Copy করুন</button>
 <p>ঠিক <b>${p.amount} BDT</b> Send Money করে নিচে তথ্য দিন:</p>
-<label>আপনার নম্বর (sender)</label><input id="sender" placeholder="01XXXXXXXXX">
-<label>TrxID</label><input id="trxid" placeholder="ABC123XYZ">
-<button class="pay ready" onclick="claim()">Verify Payment</button><p id="msg" class="muted"></p></div>
+<label>আপনার নম্বর (sender, optional)</label><input id="sender" placeholder="01XXXXXXXXX">
+<label>ট্রানজেকশন আইডি দিন *</label><input id="trxid" placeholder="যেমন: ABC123XYZ9">
+<button class="pay ready" onclick="claim()">জমা দিন</button><p id="msg" class="muted"></p></div>
 <a class="cancel" href="${esc(p.cancelUrl||'/')}">${esc(S.checkout.cancelText)}</a>
 <div class="foot"><span>🎧 ${esc(S.support)}</span><span><b>文</b> বাংলা</span></div></div>
 <script>let method=null;const NUMS=${JSON.stringify(Object.fromEntries(avail.map(k=>[k,effNum(k)])))};
 const NAMES=${JSON.stringify(LABEL)};
+function selectNum(){try{const r=document.createRange();r.selectNodeContents(document.getElementById('num'));
+const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r);}catch(e){}}
+async function copyNumber(btn){const v=document.getElementById('num').textContent.trim();let ok=false;
+try{if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){await navigator.clipboard.writeText(v);ok=true;}}catch(e){ok=false;}
+if(!ok){try{const ta=document.createElement('textarea');ta.value=v;ta.setAttribute('readonly','');
+ta.style.position='fixed';ta.style.top='0';ta.style.left='0';ta.style.opacity='0';ta.style.fontSize='16px';
+document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);
+ok=document.execCommand('copy');document.body.removeChild(ta);}catch(e){ok=false;}}
+if(ok)btn.textContent='Copied ✅';
+else{selectNum();btn.textContent='নম্বর select করা আছে — long-press করে Copy করুন';}
+setTimeout(()=>btn.textContent='নম্বর Copy করুন',2600);}
 function tabSel(el){document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e===el));}
 function sel(k){method=k;document.querySelectorAll('.mcard').forEach(e=>e.classList.toggle('sel',e.dataset.m===k));
 document.getElementById('paybtn').classList.add('ready');document.getElementById('alert').style.display='none';}
@@ -231,7 +420,7 @@ tick();setInterval(tick,1000);
 poll();</script></body></html>`;}
 function maintenancePage(){return layout('Maintenance',`<div class="wrap" style="text-align:center;padding-top:80px"><div class="big">🛠️</div><h2>${esc(settings().siteName)} Maintenance</h2><p class="muted">সাময়িকভাবে বন্ধ আছে, একটু পরে আবার চেষ্টা করুন। ${esc(settings().support)}</p></div>`);}
 function adminPage(){return layout('Admin',`<div class="wrap"><h2>${esc(settings().siteName)} Admin — সব Control</h2><div id="app">
-<div class="card" style="max-width:420px"><label>Admin Password</label><input id="pass" type="password"><button class="btn" onclick="login()">Login</button><p id="msg"></p></div></div></div>
+<div class="card" style="max-width:420px"><label>Admin Password</label><div class="passwrap"><input id="pass" type="password" autocomplete="current-password"><button type="button" class="passtoggle" onclick="togglePass('pass',this)" aria-label="Password দেখুন">👁️</button></div><button class="btn" onclick="login()">Login</button><p id="msg"></p></div></div></div>
 <style>.adminlogo{height:28px;max-width:90px;object-fit:contain;background:#fff;border-radius:6px;padding:2px 6px;vertical-align:middle}textarea{width:100%;padding:12px;border-radius:10px;border:1px solid #35509c;background:#07122b;color:#fff}</style>
 <script>
 let D=null;
@@ -244,6 +433,7 @@ const completed=ps.filter(p=>p.status==='completed');
 app.innerHTML=
 '<div class=grid><div class=card>Merchants<div class=big>'+ms.length+'</div></div><div class=card>Payments<div class=big>'+ps.length+'</div></div><div class=card>Completed<div class=big>'+completed.length+'</div></div><div class=card>Verified Amount<div class=big>৳'+completed.reduce((a,p)=>a+p.amount,0)+'</div></div><div class=card>Pending<div class=big>'+ps.filter(p=>p.status==="pending").length+'</div></div><div class=card>SMS<div class=big>'+D.smsCount+'</div></div></div>'
 
++'<div class=card><h3>💾 Data Save (GitHub backup)</h3><p>'+(D.persistence&&D.persistence.configured?'✅ চালু আছে — deploy/restart-এ data মুছবে না।':'⚠️ চালু নাই — Render-এ KS_GITHUB_TOKEN আর KS_DATA_KEY (24+ অক্ষর) বসান, নাহলে deploy-এ data মুছে যাবে।')+'</p>'+(D.persistence&&D.persistence.lastPush?'<p class=muted>শেষ save: '+escH(D.persistence.lastPush)+'</p>':'')+(D.persistence&&D.persistence.lastError?'<p class=bad>'+escH(D.persistence.lastError)+'</p>':'')+'</div>'
 +designSection(S)
 +'<div class=card><h3>⚙️ Site Settings</h3>'
 +'<label>Site Name</label><input id=s_siteName value="'+escH(S.siteName)+'">'
@@ -271,7 +461,8 @@ app.innerHTML=
 +Object.keys(m.methods).map(k=>'<div class=methodhead><img src="/'+k+'.png" alt="'+k+'"><b style="text-transform:capitalize">'+k+'</b></div><input id="mm_'+m.id+'_'+k+'" value="'+escH(m.methods[k].number||'')+'" placeholder="01XXXXXXXXX"><div class=methodrow><label><input type=checkbox id="mmo_'+m.id+'_'+k+'" '+(m.methods[k].on?'checked':'')+'> On</label></div>').join('')
 +'<button class=btn onclick="saveMerchantMethods(\\''+m.id+'\\')">Save Numbers</button>'
 +'<label>Webhook URL</label><input id="wh_'+m.id+'" value="'+escH(m.webhookUrl||'')+'">'
-+'<label>Webhook Secret</label><input value="'+escH(m.webhookSecret)+'" readonly>'
++'<label>Webhook Secret</label><input class=copyselect value="'+escH(m.webhookSecret)+'" readonly title="Tap করলে select হবে">'
++'<button class=copybtn data-copy="'+escH(m.webhookSecret)+'" onclick="copyText(this.dataset.copy,this)">📋 Copy Secret</button>'
 +'<button class="btn btn2" onclick="saveMerchantWebhook(\\''+m.id+'\\')">Save Webhook</button> '
 +'<button class="btn btn2" onclick="regenWebhookSecret(\\''+m.id+'\\')">New Secret</button> '
 +'<button class="btn btn2" onclick="regenDevice(\\''+m.id+'\\')">New SMS Device Key</button>'
@@ -322,7 +513,7 @@ async function saveMerchantMethods(id){const m=D.merchants.find(x=>x.id===id);co
 await post('/api/admin/merchants/'+id+'/methods',{methods});load();}
 async function saveMerchantWebhook(id){await post('/api/admin/merchants/'+id+'/webhook',{webhookUrl:document.getElementById('wh_'+id).value.trim()});load();}
 async function regenWebhookSecret(id){await post('/api/admin/merchants/'+id+'/webhook-secret/regen');load();}
-async function regenDevice(id){const d=await post('/api/admin/merchants/'+id+'/device-key/regen');document.getElementById('out_'+id).innerHTML='New Device Key (একবারই): <code>'+d.device_key+'</code>';}
+async function regenDevice(id){const d=await post('/api/admin/merchants/'+id+'/device-key/regen');document.getElementById('out_'+id).innerHTML='New Device Key (একবারই): <code class=copyselect>'+d.device_key+'</code> <button class=copybtn data-copy="'+d.device_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';}
 async function revokeKey(mid,kid){await post('/api/admin/merchants/'+mid+'/keys/'+kid+'/revoke');load();}
 async function act(id,a){await post('/api/admin/payments/'+id+'/'+a);load();}
 load();</script>`);}
@@ -333,6 +524,8 @@ if(settings().maintenance&&pth!=='/admin'&&pth!=='/health'&&!pth.startsWith('/ap
 if(method==='GET'&&pth==='/')return html(res,200,landing());
 if(method==='GET'&&pth==='/register')return html(res,200,authPage('register'));
 if(method==='GET'&&pth==='/login')return html(res,200,authPage('login'));
+if(method==='GET'&&pth==='/forgot')return html(res,200,forgotPage());
+if(method==='GET'&&pth==='/reset')return html(res,200,resetPage());
 if(method==='GET'&&pth==='/dashboard')return html(res,200,dashboardPage());
 if(method==='GET'&&pth==='/admin')return html(res,200,adminPage());
 if(method==='GET'&&pth==='/health')return json(res,200,{ok:true,service:settings().siteName,maintenance:!!settings().maintenance});
@@ -354,11 +547,35 @@ return json(res,201,{ok:true,merchant:publicMerchant(mer),device_key:deviceKey})
 if(method==='POST'&&pth==='/api/auth/login'){const mer=db.merchants.find(x=>x.email===String(body.email||'').toLowerCase());
 if(!mer||!checkPass(String(body.password||''),mer))return json(res,401,{error:'Email/password ভুল'});
 if(mer.disabled)return json(res,403,{error:'Account disabled, admin-এর সাথে যোগাযোগ করুন'});
-const t=token();db.sessions[t]={merchantId:mer.id,exp:Date.now()+30*864e5};save();
-res.setHeader('Set-Cookie',`kspay_session=${t}; HttpOnly; Path=/; Max-Age=${30*86400}; SameSite=Lax`);
-return json(res,200,{ok:true,merchant:publicMerchant(mer)});}
+const remember=!!body.remember;const t=token();
+db.sessions[t]={merchantId:mer.id,exp:Date.now()+(remember?30*864e5:12*3600e3)};save();
+res.setHeader('Set-Cookie',`kspay_session=${t}; HttpOnly; Path=/; SameSite=Lax${remember?`; Max-Age=${30*86400}`:''}`);
+return json(res,200,{ok:true,remember,merchant:publicMerchant(mer)});}
 if(method==='POST'&&pth==='/api/auth/logout'){const t=cookies(req).kspay_session;delete db.sessions[t];save();
 res.setHeader('Set-Cookie','kspay_session=; HttpOnly; Path=/; Max-Age=0');return json(res,200,{ok:true});}
+if(method==='POST'&&pth==='/api/auth/forgot'){
+if(!smtpConfigured())return json(res,200,{ok:true,emailConfigured:false,
+message:'Password reset email এখন চালু নাই। Admin/support-এ যোগাযোগ করুন: '+settings().support});
+const mer=db.merchants.find(x=>x.email===String(body.email||'').trim().toLowerCase());
+// Generic reply either way, so this cannot be used to check which emails have accounts.
+const generic={ok:true,emailConfigured:true,
+message:'এই email-এ account থাকলে password reset link পাঠানো হয়েছে। Inbox/spam check করুন। না আসলে admin/support: '+settings().support};
+if(mer&&!mer.disabled&&!(mer.resetRequestedAt&&Date.now()-mer.resetRequestedAt<60e3)){
+const raw=token();mer.resetTokenHash=sha(raw);mer.resetExpires=Date.now()+3600e3;mer.resetRequestedAt=Date.now();saveNow();
+try{await sendResetEmail(mer.email,SITE_URL+'/reset?token='+raw);}
+catch(e){console.error('[KS Pay reset email]',e.message||e);}}
+return json(res,200,generic);}
+if(method==='POST'&&pth==='/api/auth/reset'){
+const raw=String(body.token||''),password=String(body.password||'');
+if(!raw||password.length<6)return json(res,400,{error:'Reset link ও কমপক্ষে 6 অক্ষরের নতুন password দিন'});
+const h=sha(raw);const mer=db.merchants.find(x=>x.resetTokenHash&&safeEq(x.resetTokenHash,h));
+if(!mer||!mer.resetExpires||mer.resetExpires<Date.now()){
+if(mer){delete mer.resetTokenHash;delete mer.resetExpires;saveNow();}
+return json(res,400,{error:'Reset link ভুল বা মেয়াদ শেষ। আবার Forgot Password করুন।'});}
+const hp=hashPass(password);mer.passHash=hp.hash;mer.salt=hp.salt;
+delete mer.resetTokenHash;delete mer.resetExpires;delete mer.resetRequestedAt;
+Object.keys(db.sessions).forEach(t=>{if(db.sessions[t].merchantId===mer.id)delete db.sessions[t];});
+saveNow();return json(res,200,{ok:true,message:'Password বদলানো হয়েছে ✅ এখন নতুন password দিয়ে Login করুন।'});}
 // Merchant dashboard APIs
 const me0=merchantFromReq(req);const me=(me0&&!me0.disabled)?me0:null;
 if(pth.startsWith('/api/')&&!pth.startsWith('/api/v1/')&&!pth.startsWith('/api/auth/')&&!pth.startsWith('/api/admin/')&&pth!=='/api/sms'&&!pth.match(/^\/api\/payments\/[\w-]+\/(claim|status)$/)&&!me)
@@ -369,6 +586,11 @@ if(method==='POST'&&pth==='/api/keys'){const key='ksp_live_'+token();me.apiKeys.
 if(method==='DELETE'&&(m=pth.match(/^\/api\/keys\/([\w-]+)$/))){const k=me.apiKeys.find(x=>x.id===m[1]);if(k)k.revoked=true;saveNow();return json(res,200,{ok:true});}
 if(method==='POST'&&pth==='/api/webhook'){me.webhookUrl=String(body.webhookUrl||'');saveNow();return json(res,200,{ok:true});}
 if(method==='POST'&&pth==='/api/device-key/regen'){const key='ksp_dev_'+token();me.deviceKeyHash=sha(key);saveNow();return json(res,200,{device_key:key});}
+if(method==='POST'&&pth==='/api/payment-link'){const amount=Number(body.amount);if(!amount||amount<1||amount>1000000)return json(res,400,{error:'Amount ঠিক দিন (1-1000000)'});
+const pay={id:uid('pay_'),merchantId:me.id,amount,orderId:String(body.order_id||'').slice(0,80)||null,customerName:null,customerPhone:null,customerEmail:null,
+redirectUrl:String(body.redirect_url||'').slice(0,300)||null,cancelUrl:String(body.cancel_url||'').slice(0,300)||null,webhookUrl:me.webhookUrl||null,status:'pending',method:null,sender:null,trxid:null,created:Date.now(),expiresAt:Date.now()+(settings().checkout.expiryMinutes||15)*60e3,webhookDeliveries:[]};
+db.payments.push(pay);saveNow();
+return json(res,201,{payment_id:pay.id,payment_url:`${SITE_URL}/pay/${pay.id}`,amount,currency:'BDT',expires_at:new Date(pay.expiresAt).toISOString()});}
 // Public payment API
 if(method==='POST'&&pth==='/api/v1/payments/create'){const mer=apiMerchant(req);if(!mer)return json(res,401,{status:false,message:'Invalid API key'});
 const amount=Number(body.amount);if(!amount||amount<=0)return json(res,400,{status:false,message:'amount ঠিক দিন'});
@@ -413,7 +635,7 @@ if(method==='POST'&&pth==='/api/admin/login'){if(!ADMIN_PASS||!safeEq(body.passw
 const t=token();db.adminSessions[t]=Date.now()+864e5;save();
 res.setHeader('Set-Cookie',`kspay_admin=${t}; HttpOnly; Path=/; Max-Age=86400; SameSite=Lax`);return json(res,200,{ok:true});}
 if(pth.startsWith('/api/admin/')&&pth!=='/api/admin/login'&&!isAdmin(req))return json(res,401,{error:'admin login করুন'});
-if(method==='GET'&&pth==='/api/admin/data')return json(res,200,{settings:settings(),merchants:db.merchants.map(publicMerchant),payments:db.payments.slice(-200).reverse(),smsCount:db.sms.length});
+if(method==='GET'&&pth==='/api/admin/data')return json(res,200,{settings:settings(),merchants:db.merchants.map(publicMerchant),payments:db.payments.slice(-200).reverse(),smsCount:db.sms.length,persistence:persistStatus});
 if(method==='POST'&&pth==='/api/admin/settings'){const b=body;db.settings={siteName:String(b.siteName||'KS Pay').slice(0,60),tagline:String(b.tagline||'').slice(0,160),logoText:String(b.logoText||b.siteName||'KS Pay').slice(0,40),support:String(b.support||'সাপোর্ট').slice(0,120),maintenance:!!b.maintenance,design:sanitizeDesign(b.design||db.settings.design),checkout:{epsOn:!!(b.checkout&&b.checkout.epsOn),expiryMinutes:Math.min(120,Math.max(1,Number(b.checkout&&b.checkout.expiryMinutes)||15)),cancelText:String((b.checkout&&b.checkout.cancelText)||'বাতিল করে মার্চেন্টে ফিরে যান').slice(0,120)},methods:{}};
 Object.keys(DEFAULT_SETTINGS.methods).forEach(k=>{const v=(b.methods&&b.methods[k])||{};db.settings.methods[k]={label:String(v.label||DEFAULT_SETTINGS.methods[k].label).slice(0,60),on:v.on!==false,number:String(v.number||'').replace(/\D/g,'')};});
 saveNow();return json(res,200,{ok:true,settings:db.settings});}
@@ -430,4 +652,4 @@ return json(res,200,{ok:true,status:pay.status});}
 return html(res,404,layout('404','<div class=wrap><div class=card>Page পাওয়া যায়নি</div></div>'));
 }catch(e){console.error(e);return json(res,500,{error:'Server error'});}
 });
-server.listen(PORT,()=>console.log(`KS Pay running on ${SITE_URL} (port ${PORT})`));
+loadRemoteDb().finally(()=>server.listen(PORT,()=>console.log(`KS Pay running on ${SITE_URL} (port ${PORT})`)));
