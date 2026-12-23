@@ -302,10 +302,10 @@ function render(d){const m=d.merchant;window._tx=d.payments;app.innerHTML=\`
 <div class="card"><h3>Payment Methods (নিজের নম্বর)</h3>\${Object.keys(m.methods).map(k=>\`<div class="methodhead"><img src="/\${k}.png" alt="\${k}"><label style="text-transform:capitalize;font-weight:700;margin:0">\${k}</label></div><input id="num_\${k}" value="\${m.methods[k].number||''}" placeholder="01XXXXXXXXX"><button type="button" class="copybtn" onclick="copyText(document.getElementById('num_\${k}').value,this)">📋 নম্বর Copy</button><div class="methodrow"><label><input type="checkbox" id="on_\${k}" \${m.methods[k].on?'checked':''}> On</label><span class="muted">\${k} চালু/বন্ধ</span></div>\`).join('')}
 <button class="btn" onclick="saveMethods()">Save Methods</button></div>
 <div class="card"><h3>API Keys</h3><div id="keys">\${m.apiKeys.map(k=>\`<p><code>\${k.prefix}…</code> \${k.revoked?'<span class=bad>revoked</span>':'<span class=ok>active</span>'} \${k.revoked?'':'<button class="btn btn2" onclick="revokeKey(\\''+k.id+'\\')">Revoke</button>'}</p>\`).join('')||'<p class=muted>কোনো key নাই</p>'}</div>
-<button class="btn" onclick="newKey()">New API Key</button><p id="newkey"></p></div>
+<input id="custom_key" placeholder="নিজের API Key বসান (optional, 24+ অক্ষর)"><button class="btn" onclick="newKey()">New API Key</button><p id="newkey"></p></div>
 <div class="card"><h3>Webhook</h3><label>Webhook URL</label><input id="wh" value="\${m.webhookUrl||''}" placeholder="https://yoursite.com/kspay-webhook">
 <label>Webhook Secret (signature verify-এর জন্য)</label><input class="copyselect" value="\${m.webhookSecret}" readonly title="Tap করলে select হবে"><button class="copybtn" data-copy="\${m.webhookSecret}" onclick="copyText(this.dataset.copy,this)">📋 Copy Secret</button>
-<button class="btn" onclick="saveWebhook()">Save Webhook</button></div>
+<input id="custom_secret" placeholder="নিজের Webhook Secret বসান (optional, 24+ অক্ষর)"><button class="btn" onclick="saveWebhook()">Save Webhook</button></div>
 <div class="card"><h3>🔌 অন্য Site-এ KS Pay Add করুন (Integration)</h3>
 <p class="muted">যেকোনো website-এ এই একই Auto Payment system বসাতে পারবেন: উপরে API Key বানান, Webhook URL বসান, তারপর নিচের code আপনার site-এর server-এ বসান। Customer KS Pay checkout-এ bKash/Nagad/Rocket/Upay দিয়ে pay করবে, payment complete হইলে আপনার site-এ webhook যাবে।</p>
 <label>Payment Link বানান (code ছাড়াই share করা যাবে)</label>
@@ -320,7 +320,7 @@ function render(d){const m=d.merchant;window._tx=d.payments;app.innerHTML=\`
 <button class="copybtn" onclick="copyText(document.getElementById('snip_hook').value,this)">📋 Webhook Info Copy</button>
 <p class="muted">Payment check: GET /api/v1/payments/{payment_id} (Authorization: Bearer API_KEY)</p></div>
 <div class="card"><h3>SMS Device</h3><p class="muted">Android SMS app-এ এই server URL আর device key বসান। Key হারালে নতুন বানান (পুরনো বন্ধ হয়ে যাবে)।</p>
-<button class="btn" onclick="regenDevice()">New Device Key</button><p id="devkey"></p></div>
+<input id="custom_dev" placeholder="নিজের Device Key বসান (optional, 16+ অক্ষর)"><button class="btn" onclick="regenDevice()">New Device Key</button><p id="devkey"></p></div>
 <div class="card"><h3>Transactions</h3>
 <input id="txq" placeholder="🔍 Search ID / order / TrxID / amount" oninput="filterTx()">
 <select id="txs" onchange="filterTx()"><option value="">সব Status</option><option>completed</option><option>pending</option><option>expired</option><option>failed</option></select>
@@ -334,10 +334,10 @@ document.getElementById('txlist').innerHTML='<div class=tablewrap><table><tr><th
 +'</table></div><p class=muted>'+list.length+' transactions</p>';}
 async function saveMethods(){const methods={};Object.keys(M.methods).forEach(k=>methods[k]={number:document.getElementById('num_'+k).value.trim(),on:document.getElementById('on_'+k).checked});
 await fetch('/api/methods',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({methods})});toast('Saved ✅');load();}
-async function newKey(){const r=await fetch('/api/keys',{method:'POST'});const d=await r.json();newkey.innerHTML='নতুন API Key (একবারই দেখাবে): <code class=copyselect>'+d.api_key+'</code> <button class=copybtn data-copy="'+d.api_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('API Key তৈরি ✅');}
+async function newKey(){const ck=document.getElementById('custom_key').value.trim();const r=await fetch('/api/keys',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:ck})});const d=await r.json();newkey.innerHTML='নতুন API Key (একবারই দেখাবে): <code class=copyselect>'+d.api_key+'</code> <button class=copybtn data-copy="'+d.api_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('API Key তৈরি ✅');}
 async function revokeKey(id){await fetch('/api/keys/'+id,{method:'DELETE'});load();}
-async function saveWebhook(){await fetch('/api/webhook',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({webhookUrl:wh.value.trim()})});toast('Saved ✅');}
-async function regenDevice(){const r=await fetch('/api/device-key/regen',{method:'POST'});const d=await r.json();devkey.innerHTML='Device Key: <code class=copyselect>'+d.device_key+'</code> <button class=copybtn data-copy="'+d.device_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('Device Key তৈরি ✅');}
+async function saveWebhook(){await fetch('/api/webhook',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({webhookUrl:wh.value.trim(),webhookSecret:document.getElementById('custom_secret').value.trim()})});toast('Webhook save ✅');}
+async function regenDevice(){const r=await fetch('/api/device-key/regen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key:document.getElementById('custom_dev').value.trim()})});const d=await r.json();devkey.innerHTML='Device Key: <code class=copyselect>'+d.device_key+'</code> <button class=copybtn data-copy="'+d.device_key+'" onclick="copyText(this.dataset.copy,this)">📋 Copy</button>';toast('Device Key তৈরি ✅');}
 function fillSnippets(){
 const o=location.origin;const a=document.getElementById('snip_create'),b=document.getElementById('snip_hook');if(!a||!b)return;
 a.value="const r = await fetch('"+o+"/api/v1/payments/create', {\\n  method: 'POST',\\n  headers: { 'Content-Type': 'application/json',\\n    'Authorization': 'Bearer YOUR_API_KEY' },\\n  body: JSON.stringify({ amount: 100, order_id: 'ORD-1001',\\n    redirect_url: 'https://yoursite.com/payment-success',\\n    cancel_url: 'https://yoursite.com/payment-cancel',\\n    webhook_url: 'https://yoursite.com/kspay-webhook' })\\n});\\nconst d = await r.json();\\n// customer-কে এই link-এ পাঠান:\\nlocation.href = d.payment_url;";
@@ -595,10 +595,10 @@ if(pth.startsWith('/api/')&&!pth.startsWith('/api/v1/')&&!pth.startsWith('/api/a
 return json(res,401,{error:'Login করুন'});
 if(method==='GET'&&pth==='/api/dashboard')return json(res,200,{merchant:publicMerchant(me),payments:db.payments.filter(x=>x.merchantId===me.id).slice(-100).reverse()});
 if(method==='POST'&&pth==='/api/methods'){METHODS.forEach(k=>{if(body.methods&&body.methods[k])me.methods[k]={number:String(body.methods[k].number||'').replace(/\D/g,''),on:!!body.methods[k].on};});saveNow();return json(res,200,{ok:true,methods:me.methods});}
-if(method==='POST'&&pth==='/api/keys'){const key='ksp_live_'+token();me.apiKeys.push({id:uid('key_'),hash:sha(key),prefix:key.slice(0,16),created:Date.now(),revoked:false});saveNow();return json(res,201,{api_key:key});}
+if(method==='POST'&&pth==='/api/keys'){const key=String(body.key||'').trim()||('ksp_live_'+token());if(key.length<24)return json(res,400,{error:'API key কমপক্ষে 24 অক্ষর'});me.apiKeys.push({id:uid('key_'),hash:sha(key),prefix:key.slice(0,16),created:Date.now(),revoked:false});saveNow();return json(res,201,{api_key:key});}
 if(method==='DELETE'&&(m=pth.match(/^\/api\/keys\/([\w-]+)$/))){const k=me.apiKeys.find(x=>x.id===m[1]);if(k)k.revoked=true;saveNow();return json(res,200,{ok:true});}
-if(method==='POST'&&pth==='/api/webhook'){me.webhookUrl=String(body.webhookUrl||'');saveNow();return json(res,200,{ok:true});}
-if(method==='POST'&&pth==='/api/device-key/regen'){const key='ksp_dev_'+token();me.deviceKeyHash=sha(key);saveNow();return json(res,200,{device_key:key});}
+if(method==='POST'&&pth==='/api/webhook'){me.webhookUrl=String(body.webhookUrl||'');if(body.webhookSecret&&String(body.webhookSecret).length>=24)me.webhookSecret=String(body.webhookSecret);saveNow();return json(res,200,{ok:true});}
+if(method==='POST'&&pth==='/api/device-key/regen'){const key=String(body.key||'').trim()||('ksp_dev_'+token());if(key.length<16)return json(res,400,{error:'Device key কমপক্ষে 16 অক্ষর'});me.deviceKeyHash=sha(key);saveNow();return json(res,200,{device_key:key});}
 if(method==='POST'&&pth==='/api/payment-link'){const amount=Number(body.amount);if(!amount||amount<1||amount>1000000)return json(res,400,{error:'Amount ঠিক দিন (1-1000000)'});
 const pay={id:uid('pay_'),merchantId:me.id,amount,orderId:String(body.order_id||'').slice(0,80)||null,customerName:null,customerPhone:null,customerEmail:null,
 redirectUrl:String(body.redirect_url||'').slice(0,300)||null,cancelUrl:String(body.cancel_url||'').slice(0,300)||null,webhookUrl:me.webhookUrl||null,status:'pending',method:null,sender:null,trxid:null,created:Date.now(),expiresAt:Date.now()+(settings().checkout.expiryMinutes||15)*60e3,webhookDeliveries:[]};
