@@ -381,6 +381,17 @@ return `<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8"><meta name="v
 .foot b{color:var(--accent)}
 input{width:100%;padding:12px;border:1px solid #ccc;border-radius:10px;margin:6px 0 12px}
 .muted{color:#666;font-size:13px;text-align:center}.num{font-size:24px;font-weight:900;letter-spacing:1px;text-align:center}
+.senderbox{border-radius:0 0 18px 18px;padding:34px 18px 26px;text-align:center;color:#fff;margin:0 -16px}
+.senderbox h3{margin:0 0 22px;font-size:20px;line-height:1.45}
+.senderbox input{border:0;border-radius:16px;padding:18px;text-align:center;font-size:19px}
+.rowbtns{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:18px}
+.rowbtns button{border:0;border-radius:14px;padding:16px;font-size:16px;font-weight:800;cursor:pointer;background:#eef1f6;color:#333}
+.rowbtns button.go{background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff}
+.waitbox{border:1px solid #e3e5ea;border-radius:18px;padding:18px;margin-top:16px;background:#fff;box-shadow:0 10px 28px rgba(0,0,0,.06)}
+.copyrow{display:flex;justify-content:space-between;align-items:center;gap:12px;border:1px solid #e3e5ea;border-radius:14px;padding:14px;margin-top:12px}
+.copyrow small{display:block;color:#64748b;font-weight:800;letter-spacing:.4px}.copyrow b{font-size:21px}
+.copybtn2{border:1px solid #cbd5e1;background:#fff;border-radius:999px;padding:8px 16px;font-weight:800;color:var(--primary);cursor:pointer}
+.waiting{display:flex;justify-content:space-between;background:#eef4ff;border-radius:14px;padding:14px;margin-top:14px;color:#1d4ed8;font-weight:800}
 .alert{display:none;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;border-radius:10px;padding:12px;margin-top:14px;text-align:center;font-weight:700}
 </style></head><body><div class="box">
 <div class="head"><div class="merchant"><img class="avatar" src="/logo.webp" alt="${initials}" style="object-fit:cover"><div>
@@ -391,12 +402,15 @@ input{width:100%;padding:12px;border:1px solid #ccc;border-radius:10px;margin:6p
 <div id="step1"><div class="grid">${cards}</div>
 <div class="alert" id="alert"></div>
 <button class="pay" id="paybtn" onclick="toStep2()">${p.amount} BDT পেমেন্ট করুন</button></div>
-<div id="step2" style="display:none"><p id="inst"></p><p class="num" id="num" title="Tap করলে select হবে" onclick="selectNum()"></p>
-<button class="pay ready" style="background:linear-gradient(135deg,var(--primary),var(--accent));color:#fff" onclick="copyNumber(this)">নম্বর Copy করুন</button>
-<p>ঠিক <b>${p.amount} BDT</b> Send Money করে নিচে তথ্য দিন:</p>
-<label>আপনার নম্বর (sender, optional)</label><input id="sender" placeholder="01XXXXXXXXX">
-<label>ট্রানজেকশন আইডি দিন *</label><input id="trxid" placeholder="যেমন: ABC123XYZ9">
-<button class="pay ready" onclick="claim()">জমা দিন</button><p id="msg" class="muted"></p></div>
+<div id="step2" style="display:none"><div class="senderbox" id="senderbox"><h3 id="senderTitle"></h3><input id="sender" inputmode="numeric" placeholder="e.g 01XXXXXXXXX"></div>
+<div class="rowbtns"><button onclick="backStep1()">Cancel</button><button class="go" onclick="toStep3()">Submit</button></div><p id="msg2" class="muted"></p></div>
+<div id="step3" style="display:none"><div class="waitbox"><p>Open your <b id="appName"></b> app, choose <b style="color:#2563eb">Send Money</b>, then send exactly <b style="color:#2563eb">${p.amount} BDT</b>.</p>
+<div class="copyrow"><div><small>SEND MONEY TO THIS NUMBER</small><b id="num"></b></div><button class="copybtn2" onclick="copyVal(num.textContent,this)">Copy</button></div>
+<div class="copyrow"><div><small>SEND EXACTLY</small><b style="color:#2563eb">${p.amount} BDT</b></div><button class="copybtn2" onclick="copyVal('${p.amount}',this)">Copy</button></div>
+<div class="waiting"><span>● Waiting for your payment…</span><span id="waitTimer"></span></div>
+<p class="muted">Please wait. Your payment will be verified automatically.<br>Taking too long to verify? <a href="#" onclick="showTrx(event)">Submit Transaction ID</a></p>
+<div id="trxbox" style="display:none"><label>ট্রানজেকশন আইডি দিন *</label><input id="trxid" placeholder="যেমন: ABC123XYZ9"><button class="pay ready" onclick="claim()">জমা দিন</button></div>
+<p id="msg" class="muted"></p></div></div>
 <a class="cancel" href="${esc(p.cancelUrl||'/')}">${esc(S.checkout.cancelText)}</a>
 <div class="foot"><span>🎧 ${esc(S.support)}</span><span><b>文</b> বাংলা</span></div></div>
 <script>let method=null;const NUMS=${JSON.stringify(Object.fromEntries(avail.map(k=>[k,effNum(k)])))};
@@ -420,7 +434,14 @@ if(!method){a.textContent='আগে payment method বেছে নিন';a.st
 if(method==='eps'){a.textContent='EPS এখনও চালু হয়নি, অন্য পদ্ধতিতে পেমেন্ট করুন';a.style.display='block';return;}
 if(!NUMS[method]){a.textContent='এই পদ্ধতি এখনও চালু হয়নি, অন্য পদ্ধতিতে পেমেন্ট করুন';a.style.display='block';return;}
 step1.style.display='none';step2.style.display='block';
-inst.textContent=NAMES[method]+' নম্বরে Send Money করুন:';num.textContent=NUMS[method];}
+const COLORS={bkash:'#e2136e',nagad:'#f6921e',rocket:'#8c3494',upay:'#00a651',eps:'#009444'};
+senderbox.style.background=COLORS[method]||'#7c3aed';
+senderTitle.textContent='Enter the '+NAMES[method].split(' ')[0]+' number you will pay from.';}
+function backStep1(){step2.style.display='none';step3.style.display='none';step1.style.display='block';}
+function toStep3(){if(!/^01\d{9}$/.test(sender.value.trim())){msg2.textContent='সঠিক 11 ডিজিটের নম্বর দিন';return;}
+step2.style.display='none';step3.style.display='block';appName.textContent=NAMES[method].split(' ')[0];num.textContent=NUMS[method];poll();}
+function showTrx(e){e.preventDefault();trxbox.style.display='block';}
+async function copyVal(v,btn){try{await navigator.clipboard.writeText(v);btn.textContent='Copied ✅';}catch(e){btn.textContent='Long-press copy';}setTimeout(()=>btn.textContent='Copy',2000);}
 async function claim(){msg.textContent='যাচাই হচ্ছে…';const r=await fetch('/api/payments/${p.id}/claim',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({method,sender:sender.value.trim(),trxid:trxid.value.trim()})});
 const d=await r.json();msg.textContent=d.message||d.error||'';poll();}
 async function poll(){const r=await fetch('/api/payments/${p.id}/status');const d=await r.json();
@@ -428,7 +449,7 @@ if(d.status==='completed'){document.querySelector('.box').innerHTML='<h2 style="
 setTimeout(()=>{if(d.redirect_url)location.href=d.redirect_url;},1200);return;}
 if(d.status==='expired'||d.status==='failed'){msg.textContent='Payment '+d.status;return;}setTimeout(poll,3000);}
 function tick(){let left=Math.max(0,Math.floor((${p.expiresAt}-Date.now())/1000));
-timer.textContent=Math.floor(left/60)+'m '+String(left%60).padStart(2,'0')+'s পর মেয়াদ শেষ হবে';}
+timer.textContent=Math.floor(left/60)+'m '+String(left%60).padStart(2,'0')+'s পর মেয়াদ শেষ হবে';const wt=document.getElementById('waitTimer');if(wt)wt.textContent=Math.floor(left/60)+'m '+String(left%60).padStart(2,'0')+'s left';}
 tick();setInterval(tick,1000);
 poll();</script></body></html>`;}
 function maintenancePage(){return layout('Maintenance',`<div class="wrap" style="text-align:center;padding-top:80px"><div class="big">🛠️</div><h2>${esc(settings().siteName)} Maintenance</h2><p class="muted">সাময়িকভাবে বন্ধ আছে, একটু পরে আবার চেষ্টা করুন। ${esc(settings().support)}</p></div>`);}
