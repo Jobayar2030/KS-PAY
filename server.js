@@ -48,8 +48,10 @@ const main=await ghApi('/git/ref/heads/main');if(main.status!==200||!main.json||
 const cr=await ghApi('/git/refs',{method:'POST',headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay','Content-Type':'application/json'},body:JSON.stringify({ref:'refs/heads/'+GH_BRANCH,sha:main.json.object.sha})});
 if(cr.status!==201&&cr.status!==422)throw new Error('data branch তৈরি হয়নি ('+cr.status+')');return true;}
 async function pushDb(){if(!persistStatus.configured)return;if(ghPushing){ghDirty=true;return;}ghPushing=true;
-try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{method:'PUT',headers:{'Content-Type':'application/json','User-Agent':'KS-Pay/1.0'},body:JSON.stringify({name:'ks-pay-data',data:{enc:encryptDb()}})});
-if(!r.ok)throw new Error('Data save হয়নি ('+r.status+')');persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;}
+try{if(!GH_TOKEN&&DATA_ID){const parts=DATA_ID.split('|');const body=new URLSearchParams({access_token:parts[0],title:'KS Pay Data',content:JSON.stringify([{tag:'p',children:[encryptDb()]}]),return_content:'false'});
+const r=await fetch('https://api.telegra.ph/editPage/'+encodeURIComponent(parts[1]),{method:'POST',headers:{'User-Agent':'KS-Pay/1.0'},body});
+const j=await r.json().catch(()=>null);
+if(!r.ok||!j||!j.ok)throw new Error('Data save হয়নি ('+r.status+')');persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;}
 else{await ensureBranch();const body={message:'KS Pay data backup',content:Buffer.from(encryptDb()).toString('base64'),branch:GH_BRANCH};if(ghSha)body.sha=ghSha;
 let r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));
 if(r.status===409||r.status===422){const cur=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));if(cur.status===200&&cur.json){body.sha=cur.json.sha;ghSha=cur.json.sha;
@@ -66,11 +68,12 @@ const sm=(db.settings||{}).methods||{};db.settings.methods={};Object.keys(DEFAUL
 if(!Array.isArray(db.merchants))db.merchants=[];if(!Array.isArray(db.payments))db.payments=[];if(!Array.isArray(db.sms))db.sms=[];
 if(!db.sessions)db.sessions={};if(!db.adminSessions)db.adminSessions={};}
 async function loadRemoteDb(){if(!persistStatus.configured)return;
-try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{headers:{'User-Agent':'KS-Pay/1.0'}});
-if(r.status===404){await pushDb();return;}
+try{if(!GH_TOKEN&&DATA_ID){const parts=DATA_ID.split('|');
+const r=await fetch('https://api.telegra.ph/getPage/'+encodeURIComponent(parts[1])+'?return_content=true',{headers:{'User-Agent':'KS-Pay/1.0'}});
 const j=await r.json().catch(()=>null);
-if(!r.ok||!j||!j.data||!j.data.enc){await pushDb();return;}
-const parsed=decryptDb(j.data.enc);
+const enc=j&&j.ok&&j.result&&Array.isArray(j.result.content)&&j.result.content[0]&&Array.isArray(j.result.content[0].children)?String(j.result.content[0].children[0]||''):'';
+if(!enc.startsWith('{')){await pushDb();return;}
+const parsed=decryptDb(enc);
 db=Object.assign({merchants:[],payments:[],sms:[],sessions:{},adminSessions:{},settings:JSON.parse(JSON.stringify(DEFAULT_SETTINGS))},parsed);
 normalizeDb();writeLocalDb();persistStatus.loaded=true;persistStatus.lastError=null;console.log('[persist] data loaded');return;}
 const r=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));
