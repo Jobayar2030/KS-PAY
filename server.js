@@ -48,7 +48,7 @@ const main=await ghApi('/git/ref/heads/main');if(main.status!==200||!main.json||
 const cr=await ghApi('/git/refs',{method:'POST',headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay','Content-Type':'application/json'},body:JSON.stringify({ref:'refs/heads/'+GH_BRANCH,sha:main.json.object.sha})});
 if(cr.status!==201&&cr.status!==422)throw new Error('data branch তৈরি হয়নি ('+cr.status+')');return true;}
 async function pushDb(){if(!persistStatus.configured)return;if(ghPushing){ghDirty=true;return;}ghPushing=true;
-try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'ks-pay-data',data:{enc:encryptDb()}})});
+try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{method:'PUT',headers:{'Content-Type':'application/json','User-Agent':'KS-Pay/1.0'},body:JSON.stringify({name:'ks-pay-data',data:{enc:encryptDb()}})});
 if(!r.ok)throw new Error('Data save হয়নি ('+r.status+')');persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;}
 else{await ensureBranch();const body={message:'KS Pay data backup',content:Buffer.from(encryptDb()).toString('base64'),branch:GH_BRANCH};if(ghSha)body.sha=ghSha;
 let r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));
@@ -66,7 +66,7 @@ const sm=(db.settings||{}).methods||{};db.settings.methods={};Object.keys(DEFAUL
 if(!Array.isArray(db.merchants))db.merchants=[];if(!Array.isArray(db.payments))db.payments=[];if(!Array.isArray(db.sms))db.sms=[];
 if(!db.sessions)db.sessions={};if(!db.adminSessions)db.adminSessions={};}
 async function loadRemoteDb(){if(!persistStatus.configured)return;
-try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID));
+try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{headers:{'User-Agent':'KS-Pay/1.0'}});
 if(r.status===404){await pushDb();return;}
 const j=await r.json().catch(()=>null);
 if(!r.ok||!j||!j.data||!j.data.enc){await pushDb();return;}
