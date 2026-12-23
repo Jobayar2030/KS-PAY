@@ -1,0 +1,1 @@
+{"description":"KS Pay — own-brand SMS-verified auto payment gateway","engines":{"node":">=18"},"main":"server.js","name":"ks-pay","scripts":{"start":"node server.js"},"version":"1.0.0"}
