@@ -357,8 +357,8 @@ const LABEL={nagad:S.methods.nagad.label,rocket:S.methods.rocket.label,bkash:S.m
 const cards=order.map(k=>`<div class="mcard" data-m="${k}" onclick="sel('${k}')"><div class="mlogo">${LOGO[k]}</div><div class="mlabel">${LABEL[k]}</div></div>`).join('');
 const initials=esc((m.store||'KS').split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase());
 return `<!DOCTYPE html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(m.store)} — Payment</title><link rel="icon" type="image/webp" href="/logo.webp">
-<style>${cssVars()}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#fff;color:#111}
-.box{max-width:560px;margin:0 auto;padding:18px 16px 24px;min-height:100vh;display:flex;flex-direction:column}
+<style>${cssVars()}*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#eef6ff;color:#111}
+.box{max-width:560px;margin:18px auto;padding:18px 16px 24px;min-height:calc(100vh - 36px);display:flex;flex-direction:column;background:#fff;border-radius:24px;box-shadow:0 18px 50px rgba(15,23,42,.12)}
 .head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
 .merchant{display:flex;gap:10px;align-items:flex-start;min-width:0}
 .avatar{width:46px;height:46px;border-radius:50%;background:linear-gradient(135deg,var(--primary),var(--accent));color:var(--primary);font-weight:900;display:flex;align-items:center;justify-content:center;flex:none;border:2px solid var(--primary)}
@@ -395,9 +395,9 @@ input{width:100%;padding:12px;border:1px solid #ccc;border-radius:10px;margin:6p
 .alert{display:none;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;border-radius:10px;padding:12px;margin-top:14px;text-align:center;font-weight:700}
 </style></head><body><div class="box">
 <div class="head"><div class="merchant"><img class="avatar" src="/logo.webp" alt="${initials}" style="object-fit:cover"><div>
-<div class="mname">${esc(m.store)}</div><div class="trxid">Trx ID: ${esc(p.id)}</div>
+<div style="color:#8a8f98;font-size:12px;font-weight:800;letter-spacing:1px">PAYING TO</div><div class="mname">${esc(m.store)}</div><div class="trxid">Trx ID: ${esc(p.id)}</div>
 <div class="count" id="timer"></div></div></div>
-<div class="amt">${p.amount} BDT <span>⌄</span></div></div>
+<div style="text-align:right"><div style="color:#8a8f98;font-size:12px;font-weight:800;letter-spacing:1px">TOTAL DUE</div><div class="amt">${p.amount} BDT</div></div></div>
 <div class="tabs"><div class="tab on" onclick="tabSel(this)">▦ সব পদ্ধতি</div><div class="tab" onclick="tabSel(this)">📱 মোবাইল ব্যাংকিং</div></div>
 <div id="step1"><div class="grid">${cards}</div>
 <div class="alert" id="alert"></div>
