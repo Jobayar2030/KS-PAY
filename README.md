@@ -18,7 +18,8 @@ Send Money, Android phone-এ আসা SMS দিয়ে auto verify, merchan
   sender + TrxID claim, polling, success redirect
 - SMS auto verification (claim-first ও SMS-first দুটোই), duplicate TrxID idempotent
 - HMAC-SHA256 signed webhook (`X-KSPay-Signature: sha256=...`), delivery record
-- Admin panel `/admin`: merchants, payments, manual approve/reject, stats
+- Admin panel `/admin` (সব control): site name/tagline/logo text/support, maintenance mode, checkout settings (EPS card, expiry, cancel text), payment method labels/on-off/default numbers, merchants enable/disable + per-merchant numbers/webhook/device key, payments search/approve/reject, API keys list/revoke, stats
+- আসল brand logo: `bkash.png`, `nagad.png`, `rocket.png`, `upay.png` (checkout/landing/dashboard/admin-এ); EPS styled wordmark
 - কোনো external dependency নাই — শুধু Node built-in
 
 ## Run locally
