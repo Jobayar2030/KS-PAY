@@ -33,8 +33,8 @@ function saveNow(){writeLocalDb();schedulePush();}
 // Env: KS_GITHUB_TOKEN (fine-grained PAT, Contents read/write on KS_GITHUB_REPO),
 // KS_DATA_KEY (long random passphrase, min 24 chars; encrypts data before upload),
 // optional KS_GITHUB_REPO (default Jobayar2030/KS-PAY), KS_DATA_BRANCH (default ks-data).
-const GH_TOKEN=process.env.KS_GITHUB_TOKEN||'',GH_REPO=process.env.KS_GITHUB_REPO||'Jobayar2030/KS-PAY',GH_BRANCH=process.env.KS_DATA_BRANCH||'ks-data',DATA_KEY=process.env.KS_DATA_KEY||'';
-const persistStatus={configured:!!(GH_TOKEN&&DATA_KEY.length>=24),loaded:false,lastPush:null,lastError:!GH_TOKEN?'KS_GITHUB_TOKEN set নাই':(DATA_KEY.length<24?'KS_DATA_KEY কমপক্ষে 24 অক্ষর দিন':null)};
+const GH_TOKEN=process.env.KS_GITHUB_TOKEN||'',GH_REPO=process.env.KS_GITHUB_REPO||'Jobayar2030/KS-PAY',GH_BRANCH=process.env.KS_DATA_BRANCH||'ks-data',DATA_KEY=process.env.KS_DATA_KEY||'',DATA_ID=process.env.KS_DATA_ID||'';
+const persistStatus={configured:!!((GH_TOKEN||DATA_ID)&&DATA_KEY.length>=24),loaded:false,lastPush:null,lastError:!(GH_TOKEN||DATA_ID)?'KS_GITHUB_TOKEN বা KS_DATA_ID set নাই':(DATA_KEY.length<24?'KS_DATA_KEY কমপক্ষে 24 অক্ষর দিন':null)};
 let ghSha=null,ghTimer=null,ghPushing=false,ghDirty=false;
 function encryptDb(){const iv=crypto.randomBytes(12);const c=crypto.createCipheriv('aes-256-gcm',crypto.scryptSync(DATA_KEY,'ks-pay-data-v1',32),iv);
 const data=Buffer.concat([c.update(JSON.stringify(db),'utf8'),c.final()]);return JSON.stringify({v:1,iv:iv.toString('base64'),tag:c.getAuthTag().toString('base64'),data:data.toString('base64')});}
@@ -48,13 +48,15 @@ const main=await ghApi('/git/ref/heads/main');if(main.status!==200||!main.json||
 const cr=await ghApi('/git/refs',{method:'POST',headers:{Authorization:'Bearer '+GH_TOKEN,Accept:'application/vnd.github+json','User-Agent':'KS-Pay','Content-Type':'application/json'},body:JSON.stringify({ref:'refs/heads/'+GH_BRANCH,sha:main.json.object.sha})});
 if(cr.status!==201&&cr.status!==422)throw new Error('data branch তৈরি হয়নি ('+cr.status+')');return true;}
 async function pushDb(){if(!persistStatus.configured)return;if(ghPushing){ghDirty=true;return;}ghPushing=true;
-try{await ensureBranch();const body={message:'KS Pay data backup',content:Buffer.from(encryptDb()).toString('base64'),branch:GH_BRANCH};if(ghSha)body.sha=ghSha;
+try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'ks-pay-data',data:{enc:encryptDb()}})});
+if(!r.ok)throw new Error('Data save হয়নি ('+r.status+')');persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;}
+else{await ensureBranch();const body={message:'KS Pay data backup',content:Buffer.from(encryptDb()).toString('base64'),branch:GH_BRANCH};if(ghSha)body.sha=ghSha;
 let r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));
 if(r.status===409||r.status===422){const cur=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));if(cur.status===200&&cur.json){body.sha=cur.json.sha;ghSha=cur.json.sha;
 r=await ghApi('/contents/data/db.enc.json',ghWriteOpts(body));}}
 if(r.status!==200&&r.status!==201)throw new Error('GitHub save হয়নি ('+r.status+')');
-if(r.json&&r.json.content)ghSha=r.json.content.sha;persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;
-}catch(e){persistStatus.lastError=String(e.message||e);console.error('[persist]',persistStatus.lastError);}
+if(r.json&&r.json.content)ghSha=r.json.content.sha;persistStatus.lastPush=new Date().toISOString();persistStatus.lastError=null;}}
+catch(e){persistStatus.lastError=String(e.message||e);console.error('[persist]',persistStatus.lastError);}
 ghPushing=false;if(ghDirty){ghDirty=false;schedulePush();}}
 function schedulePush(){if(!persistStatus.configured)return;clearTimeout(ghTimer);ghTimer=setTimeout(pushDb,2500);}
 function normalizeDb(){db.settings=Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)),db.settings||{});
@@ -64,7 +66,14 @@ const sm=(db.settings||{}).methods||{};db.settings.methods={};Object.keys(DEFAUL
 if(!Array.isArray(db.merchants))db.merchants=[];if(!Array.isArray(db.payments))db.payments=[];if(!Array.isArray(db.sms))db.sms=[];
 if(!db.sessions)db.sessions={};if(!db.adminSessions)db.adminSessions={};}
 async function loadRemoteDb(){if(!persistStatus.configured)return;
-try{const r=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));
+try{if(!GH_TOKEN&&DATA_ID){const r=await fetch('https://api.restful-api.dev/objects/'+encodeURIComponent(DATA_ID));
+if(r.status===404){await pushDb();return;}
+const j=await r.json().catch(()=>null);
+if(!r.ok||!j||!j.data||!j.data.enc){await pushDb();return;}
+const parsed=decryptDb(j.data.enc);
+db=Object.assign({merchants:[],payments:[],sms:[],sessions:{},adminSessions:{},settings:JSON.parse(JSON.stringify(DEFAULT_SETTINGS))},parsed);
+normalizeDb();writeLocalDb();persistStatus.loaded=true;persistStatus.lastError=null;console.log('[persist] data loaded');return;}
+const r=await ghApi('/contents/data/db.enc.json?ref='+encodeURIComponent(GH_BRANCH));
 if(r.status===404){await pushDb();return;}
 if(r.status!==200||!r.json||!r.json.content)throw new Error('GitHub data পড়া যায়নি ('+r.status+')');
 ghSha=r.json.sha;const parsed=decryptDb(Buffer.from(r.json.content,'base64').toString('utf8'));
@@ -433,7 +442,7 @@ const completed=ps.filter(p=>p.status==='completed');
 app.innerHTML=
 '<div class=grid><div class=card>Merchants<div class=big>'+ms.length+'</div></div><div class=card>Payments<div class=big>'+ps.length+'</div></div><div class=card>Completed<div class=big>'+completed.length+'</div></div><div class=card>Verified Amount<div class=big>৳'+completed.reduce((a,p)=>a+p.amount,0)+'</div></div><div class=card>Pending<div class=big>'+ps.filter(p=>p.status==="pending").length+'</div></div><div class=card>SMS<div class=big>'+D.smsCount+'</div></div></div>'
 
-+'<div class=card><h3>💾 Data Save (GitHub backup)</h3><p>'+(D.persistence&&D.persistence.configured?'✅ চালু আছে — deploy/restart-এ data মুছবে না।':'⚠️ চালু নাই — Render-এ KS_GITHUB_TOKEN আর KS_DATA_KEY (24+ অক্ষর) বসান, নাহলে deploy-এ data মুছে যাবে।')+'</p>'+(D.persistence&&D.persistence.lastPush?'<p class=muted>শেষ save: '+escH(D.persistence.lastPush)+'</p>':'')+(D.persistence&&D.persistence.lastError?'<p class=bad>'+escH(D.persistence.lastError)+'</p>':'')+'</div>'
++'<div class=card><h3>💾 Data Save (backup)</h3><p>'+(D.persistence&&D.persistence.configured?'✅ চালু আছে — deploy/restart-এ data মুছবে না।':'⚠️ চালু নাই — Render-এ KS_DATA_ID আর KS_DATA_KEY (24+ অক্ষর) বসান, নাহলে deploy-এ data মুছে যাবে।')+'</p>'+(D.persistence&&D.persistence.lastPush?'<p class=muted>শেষ save: '+escH(D.persistence.lastPush)+'</p>':'')+(D.persistence&&D.persistence.lastError?'<p class=bad>'+escH(D.persistence.lastError)+'</p>':'')+'</div>'
 +designSection(S)
 +'<div class=card><h3>⚙️ Site Settings</h3>'
 +'<label>Site Name</label><input id=s_siteName value="'+escH(S.siteName)+'">'
